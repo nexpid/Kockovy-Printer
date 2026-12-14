@@ -221,5 +221,11 @@
     "mp3-ready": "Připraveno ({0} tónů)",
     "mp3-playing-printer": "Hraje {0} / {1}",
     "retract-paper": "↑ Natáhnout papír",
-    "feed-paper": "↓ Vysunout papír"
+    "feed-paper": "↓ Vysunout papír",
+    "install-app": "Instalovat aplikaci",
+    "connect-bluetooth": "Připojit BT",
+    "web-bluetooth-mode": "Použít Web Bluetooth (přímo z prohlížeče)",
+    "web-bluetooth-unsupported": "Tento prohlížeč nepodporuje Web Bluetooth (použij Chrome / Brave / Edge přes HTTPS).",
+    "connected-device": "Připojeno: {0}",
+    "disconnected-device": "Tiskárna odpojena"
 }

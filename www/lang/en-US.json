@@ -222,5 +222,11 @@
     "mp3-ready": "Ready ({0} notes)",
     "mp3-playing-printer": "Playing {0} / {1}",
     "retract-paper": "↑ Retract paper",
-    "feed-paper": "↓ Feed paper"
+    "feed-paper": "↓ Feed paper",
+    "install-app": "Install app",
+    "connect-bluetooth": "Connect BT",
+    "web-bluetooth-mode": "Use Web Bluetooth (direct from browser)",
+    "web-bluetooth-unsupported": "This browser does not support Web Bluetooth (use Chrome / Brave / Edge over HTTPS).",
+    "connected-device": "Connected: {0}",
+    "disconnected-device": "Printer disconnected"
 }

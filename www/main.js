@@ -1099,11 +1099,11 @@ async function initI18n(current_language) {
     /** @type {HTMLSelectElement} */
     let language_select = document.getElementById('select-language');
     /** @type {{ [code: string]: string }} */
-    let list = await fetch('/lang/list.json').then(r => r.json());
+    let list = await fetch('./lang/list.json').then(r => r.json());
     let use_language = async (value) => {
         language = value;
         i18n.useLanguage(language);
-        i18n.add(value, await fetch(`/lang/${value}.json`).then(r => r.json()), true);
+        i18n.add(value, await fetch(`./lang/${value}.json`).then(r => r.json()), true);
         applyI18nToDom();
     }
     language_select.addEventListener('change', () => use_language(language_select.value));
@@ -1171,6 +1171,11 @@ class Main {
     connectPromise;
     isPrinting;
     cancelPrintRequested;
+    hasServer;
+    useWebBluetooth;
+    /** @type {WebBlePrinter | null} */
+    webBle;
+    _deferredInstallPrompt;
     constructor() {
         this.allowSet = false;
         this.testUnknownDevice = false;
@@ -1182,6 +1187,17 @@ class Main {
         this.connectPromise = null;
         this.isPrinting = false;
         this.cancelPrintRequested = false;
+        this.hasServer = false;
+        this.useWebBluetooth = false;
+        this._deferredInstallPrompt = null;
+        this.webBle = typeof WebBlePrinter === 'function' ? new WebBlePrinter() : null;
+        if (this.webBle) {
+            this.webBle.onDisconnect(() => {
+                this.connected = false;
+                if (this.useWebBluetooth) Notice.warn('disconnected-device');
+            });
+        }
+        this.initPwa();
         // window.addEventListener('unload', () => this.exit());
         /** @type {HTMLIFrameElement} */
         let iframe = document.getElementById('frame');
@@ -1238,14 +1254,24 @@ class Main {
 
         this.conf('#device-options', 'change', 'printer',
             (value) => {
-                if (!value) return;
+                if (!value || this.useWebBluetooth) return;
                 this.connected = false;
-                this.connectPromise = callApi('/connect', { device: value })
+                this.connectPromise = callApi('./connect', { device: value })
                     .then(() => { this.connected = true; })
                     .catch(() => { this.connected = false; });
                 return this.connectPromise;
             }
         );
+        const wbToggle = document.querySelector('[name="use-web-bluetooth"]');
+        if (wbToggle) {
+            wbToggle.addEventListener('change', (e) => {
+                this.useWebBluetooth = e.currentTarget.checked || !this.hasServer;
+                this.settings['use_web_bluetooth'] = this.useWebBluetooth;
+                this.connected = this.useWebBluetooth ? Boolean(this.webBle && this.webBle.isConnected) : false;
+                this.updateTransportUi();
+                this.set({ use_web_bluetooth: this.useWebBluetooth });
+            });
+        }
         this.conf('[name="algo"]'  , 'change', 'mono_algorithm',
             (value) => this.settings['text_mode'] = (value === 'algo-direct')
         );
@@ -1295,6 +1321,7 @@ class Main {
         this.promise = new Promise(async (resolve, reject) => {
             await this.loadConfig();
             await initI18n(this.settings['language']);
+            this.updateTransportUi();
             await this.activateConfig();
 
             // one exception
@@ -1321,17 +1348,100 @@ class Main {
             resolve();
         });
     }
+    static STORAGE_KEY = 'cat-printer-pwa-settings-v4';
+    static defaultSettings() {
+        return {
+            version: 4,
+            first_run: false,
+            scan_time: 4,
+            dry_run: false,
+            energy: 64,
+            quality: 20,
+            dark_theme: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches,
+            mono_algorithm: 'algo-steinberg',
+            text_mode: false,
+            transparent_as_white: true,
+            flip: false
+        };
+    }
+    initPwa() {
+        if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+            navigator.serviceWorker.register('./sw.js').catch(() => {});
+        }
+        const btnInstall = document.getElementById('button-install-pwa');
+        window.addEventListener('beforeinstallprompt', (e) => {
+            e.preventDefault();
+            this._deferredInstallPrompt = e;
+            if (btnInstall) btnInstall.classList.remove('hidden');
+        });
+        window.addEventListener('appinstalled', () => {
+            this._deferredInstallPrompt = null;
+            if (btnInstall) btnInstall.classList.add('hidden');
+        });
+        if (btnInstall) {
+            btnInstall.addEventListener('click', async () => {
+                if (!this._deferredInstallPrompt) return;
+                this._deferredInstallPrompt.prompt();
+                try { await this._deferredInstallPrompt.userChoice; } catch (_) {}
+                this._deferredInstallPrompt = null;
+                btnInstall.classList.add('hidden');
+            });
+        }
+    }
+    updateTransportUi() {
+        const btnExit = document.getElementById('button-exit');
+        const rowScanTime = document.getElementById('row-scan-time');
+        const wbToggle = document.querySelector('[name="use-web-bluetooth"]');
+        const btnRefresh = document.getElementById('device-refresh');
+        if (btnExit) btnExit.classList.toggle('hidden', !this.hasServer);
+        if (rowScanTime) rowScanTime.classList.toggle('hidden', this.useWebBluetooth);
+        if (wbToggle) {
+            wbToggle.checked = this.useWebBluetooth;
+            wbToggle.disabled = !this.hasServer;
+        }
+        if (btnRefresh) {
+            btnRefresh.setAttribute('data-i18n', this.useWebBluetooth ? 'connect-bluetooth' : 'scan');
+            applyI18nToDom();
+        }
+    }
     query(key) { return this.settings[key]; }
-    /** Sync setting(s) to server ("set") */
+    /** Sync setting(s) to server or localStorage */
     async set(body, errorPreHandler) {
-        if (this.allowSet) return await callApi('/set', body, errorPreHandler);
-        else return null;
+        if (!this.allowSet) return null;
+        if (this.hasServer) {
+            return await callApi('./set', body, errorPreHandler);
+        }
+        try {
+            Object.assign(this.settings, body || {});
+            localStorage.setItem(Main.STORAGE_KEY, JSON.stringify(this.settings));
+        } catch (_) {}
+        return {};
     }
     /**
-     * Load saved config from server
+     * Load saved config from server if available, otherwise switch to standalone PWA Web Bluetooth mode.
      */
     async loadConfig() {
-        this.settings = await callApi('/query');
+        try {
+            const resp = await fetch('./query', { method: 'POST', body: '{}' });
+            const ct = resp.headers.get('Content-Type') || '';
+            if (resp.ok && ct.includes('application/json')) {
+                this.settings = await resp.json();
+                this.hasServer = true;
+                this.useWebBluetooth = Boolean(this.settings['use_web_bluetooth']);
+                this.updateTransportUi();
+                return;
+            }
+        } catch (_) {
+            // Static host / offline PWA mode
+        }
+        this.hasServer = false;
+        this.useWebBluetooth = true;
+        let saved = {};
+        try {
+            saved = JSON.parse(localStorage.getItem(Main.STORAGE_KEY) || '{}') || {};
+        } catch (_) {}
+        this.settings = Object.assign(Main.defaultSettings(), saved);
+        this.updateTransportUi();
     }
     /**
      * Activate all setters with corresponding values in settings.
@@ -1393,7 +1503,7 @@ class Main {
         )
             this.settings['version'] = -1;
         await this.set(this.settings);
-        await callApi('/exit');
+        if (this.hasServer) await callApi('./exit');
         window.close();
         // Browser may block the exit
         Notice.note('you-can-close-this-page-manually');
@@ -1420,15 +1530,42 @@ class Main {
         return null;
     }
     async searchDevices() {
+        if (this.useWebBluetooth) {
+            if (!this.webBle || !WebBlePrinter.isSupported()) {
+                Notice.error('web-bluetooth-unsupported');
+                return 0;
+            }
+            try {
+                Notice.wait('connecting');
+                const dev = await this.webBle.requestAndConnect(this.testUnknownDevice);
+                this.testUnknownDevice = false;
+                this.connected = true;
+                this.devices = [dev];
+                this.deviceOptions.innerHTML = '';
+                const option = document.createElement('option');
+                option.value = `${dev.name},${dev.address}`;
+                option.innerText = dev.name;
+                this.deviceOptions.appendChild(option);
+                Notice.note('connected-device', [dev.name]);
+                return 1;
+            } catch (err) {
+                this.testUnknownDevice = false;
+                if (err && err.name === 'NotFoundError') {
+                    Notice.note('no-available-devices-found');
+                    return 0;
+                }
+                Notice.error(err?.message || String(err));
+                return 0;
+            }
+        }
         Notice.wait('scanning-for-devices');
-        const search_result = await callApi('/devices', {
+        const search_result = await callApi('./devices', {
             everything: this.testUnknownDevice
         }, this.handleBluetoothProblem);
         this.devices = [];
         this.connected = false;
         if (search_result === null) return 0;
         const devices = this.devices = search_result.devices;
-        // for (const e of this.deviceOptions.children) e.remove();
         this.deviceOptions.innerHTML = '';
         if (devices.length === 0) {
             Notice.note('no-available-devices-found');
@@ -1445,6 +1582,32 @@ class Main {
         }
         Ev.dispatch('#device-options', 'change');
         return devices.length;
+    }
+    async ensureConnected() {
+        if (this.useWebBluetooth) {
+            if (!this.webBle || !WebBlePrinter.isSupported()) {
+                Notice.error('web-bluetooth-unsupported');
+                return false;
+            }
+            if (this.webBle.isConnected) {
+                this.connected = true;
+                return true;
+            }
+            const count = await this.searchDevices();
+            return count > 0 && this.webBle.isConnected;
+        }
+        if (this.connected) return true;
+        const count = await this.searchDevices();
+        if (count === 0) {
+            Notice.warn('no-available-devices-found');
+            return false;
+        }
+        if (count === 1) {
+            if (this.connectPromise) await this.connectPromise;
+            return true;
+        }
+        Notice.note('multiple-devices-found-please-specify-one');
+        return false;
     }
     initMp3Player() {
         const viewMp3 = document.getElementById('noise-view-mp3');
@@ -1708,23 +1871,24 @@ class Main {
         const oscillate = Boolean(document.querySelector('[name="mp3-oscillate"]')?.checked);
         this.isPrinting = true;
         try {
-            if (!this.connected) {
-                const count = await this.searchDevices();
-                if (count === 0) { Notice.warn('no-available-devices-found'); return; }
-                if (count === 1 && this.connectPromise) await this.connectPromise;
-                else if (count > 1) { Notice.note('multiple-devices-found-please-specify-one'); return; }
-            }
+            if (!(await this.ensureConnected())) return;
             Notice.wait('mp3-calibrate');
-            const response = await fetch('/noise', {
-                method: 'POST',
-                body: JSON.stringify({ pattern: 'calibrate', speed: 8, steps: 48, oscillate })
-            });
-            if (!response.ok) {
-                const error_data = await response.json();
-                Notice.error(error_data.details || error_data.name);
-                return;
+            if (this.useWebBluetooth) {
+                await this.webBle.playNoise({ pattern: 'calibrate', speed: 8, steps: 48, oscillate });
+            } else {
+                const response = await fetch('./noise', {
+                    method: 'POST',
+                    body: JSON.stringify({ pattern: 'calibrate', speed: 8, steps: 48, oscillate })
+                });
+                if (!response.ok) {
+                    const error_data = await response.json();
+                    Notice.error(error_data.details || error_data.name);
+                    return;
+                }
             }
             Notice.note('finished');
+        } catch (err) {
+            Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
         }
@@ -1747,18 +1911,7 @@ class Main {
         if (btnStop) btnStop.classList.remove('hidden');
 
         try {
-            if (!this.connected) {
-                const count = await this.searchDevices();
-                if (count === 0) {
-                    Notice.warn('no-available-devices-found');
-                    return;
-                } else if (count === 1) {
-                    if (this.connectPromise) await this.connectPromise;
-                } else {
-                    Notice.note('multiple-devices-found-please-specify-one');
-                    return;
-                }
-            }
+            if (!(await this.ensureConnected())) return;
 
             for (let i = 0; i < batches.length; i++) {
                 if (this.cancelPrintRequested) {
@@ -1770,22 +1923,28 @@ class Main {
                 this.audioEngine.drawVisualization(waveform);
                 Notice.wait('mp3-playing-printer', [this.formatTime(batch.startSec), this.formatTime(totalEnd)]);
 
-                const response = await fetch('/noise/sequence', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                        notes: batch.events,
-                        oscillate,
-                        init: i === 0
-                    })
-                });
-                if (!response.ok) {
-                    const error_data = await response.json();
-                    Notice.error(error_data.details || error_data.name);
-                    return;
+                if (this.useWebBluetooth) {
+                    await this.webBle.playSequence(batch.events, { oscillate, init: i === 0 });
+                } else {
+                    const response = await fetch('./noise/sequence', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            notes: batch.events,
+                            oscillate,
+                            init: i === 0
+                        })
+                    });
+                    if (!response.ok) {
+                        const error_data = await response.json();
+                        Notice.error(error_data.details || error_data.name);
+                        return;
+                    }
                 }
             }
             if (this.cancelPrintRequested) Notice.warn('print-cancelled');
             else Notice.note('finished');
+        } catch (err) {
+            Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
             this.cancelPrintRequested = false;
@@ -1799,22 +1958,23 @@ class Main {
         if (this.isPrinting) return;
         this.isPrinting = true;
         try {
-            if (!this.connected) {
-                const count = await this.searchDevices();
-                if (count === 0) { Notice.warn('no-available-devices-found'); return; }
-                if (count === 1 && this.connectPromise) await this.connectPromise;
-                else if (count > 1) { Notice.note('multiple-devices-found-please-specify-one'); return; }
-            }
-            const response = await fetch('/paper', {
-                method: 'POST',
-                body: JSON.stringify({ direction, steps: 80, speed: 12 })
-            });
-            if (!response.ok) {
-                const error_data = await response.json();
-                Notice.error(error_data.details || error_data.name);
-                return;
+            if (!(await this.ensureConnected())) return;
+            if (this.useWebBluetooth) {
+                await this.webBle.movePaper({ direction, steps: 80, speed: 12 });
+            } else {
+                const response = await fetch('./paper', {
+                    method: 'POST',
+                    body: JSON.stringify({ direction, steps: 80, speed: 12 })
+                });
+                if (!response.ok) {
+                    const error_data = await response.json();
+                    Notice.error(error_data.details || error_data.name);
+                    return;
+                }
             }
             Notice.note('finished');
+        } catch (err) {
+            Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
         }
@@ -1835,18 +1995,7 @@ class Main {
         if (btnStop) btnStop.classList.remove('hidden');
 
         try {
-            if (!this.connected) {
-                const count = await this.searchDevices();
-                if (count === 0) {
-                    Notice.warn('no-available-devices-found');
-                    return;
-                } else if (count === 1) {
-                    if (this.connectPromise) await this.connectPromise;
-                } else {
-                    Notice.note('multiple-devices-found-please-specify-one');
-                    return;
-                }
-            }
+            if (!(await this.ensureConnected())) return;
 
             for (let i = 1; i <= repeats; i++) {
                 if (this.cancelPrintRequested) {
@@ -1854,18 +2003,24 @@ class Main {
                     return;
                 }
                 Notice.wait('noise-playing', [i, repeats]);
-                const response = await fetch('/noise', {
-                    method: 'POST',
-                    body: JSON.stringify({ pattern, speed, steps: 48, oscillate })
-                });
-                if (!response.ok) {
-                    const error_data = await response.json();
-                    Notice.error(error_data.details || error_data.name);
-                    return;
+                if (this.useWebBluetooth) {
+                    await this.webBle.playNoise({ pattern, speed, steps: 48, oscillate });
+                } else {
+                    const response = await fetch('./noise', {
+                        method: 'POST',
+                        body: JSON.stringify({ pattern, speed, steps: 48, oscillate })
+                    });
+                    if (!response.ok) {
+                        const error_data = await response.json();
+                        Notice.error(error_data.details || error_data.name);
+                        return;
+                    }
                 }
             }
             if (this.cancelPrintRequested) Notice.warn('print-cancelled');
             else Notice.note('finished');
+        } catch (err) {
+            Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
             this.cancelPrintRequested = false;
@@ -1888,22 +2043,16 @@ class Main {
         if (btnStop) btnStop.classList.remove('hidden');
 
         try {
-            await this.set(this.settings);
-            if (!this.connected) {
-                const count = await this.searchDevices();
-                if (count === 0) {
-                    Notice.warn('no-available-devices-found');
-                    return;
-                } else if (count === 1) {
-                    if (this.connectPromise) await this.connectPromise;
-                } else {
-                    Notice.note('multiple-devices-found-please-specify-one');
-                    Hider.show('print');
-                    return;
-                }
+            // In Web Bluetooth mode, call ensureConnected FIRST to preserve the browser user gesture!
+            if (this.useWebBluetooth) {
+                if (!(await this.ensureConnected())) return;
+                await this.set(this.settings);
+            } else {
+                await this.set(this.settings);
+                if (!(await this.ensureConnected())) return;
             }
 
-            const pbmBlob = this.canvasController.makePbm();
+            const pbmBlob = this.useWebBluetooth ? null : this.canvasController.makePbm();
             for (let copyIdx = 1; copyIdx <= copies; copyIdx++) {
                 if (this.cancelPrintRequested) {
                     Notice.warn('print-cancelled');
@@ -1912,43 +2061,57 @@ class Main {
                 if (copies > 1) Notice.wait('printing-copy', [copyIdx, copies]);
                 else Notice.wait('printing');
 
-                let response = await fetch('/print', {
-                    method: 'POST',
-                    body: pbmBlob
-                });
+                if (this.useWebBluetooth) {
+                    await this.webBle.printBitmap(
+                        this.canvasController.previewPbm,
+                        this.canvasController.canvas.width,
+                        this.canvasController.canvas.height,
+                        {
+                            energy: this.settings.energy ?? 64,
+                            quality: this.settings.quality ?? 20,
+                            flip: Boolean(this.settings.flip),
+                            dryRun: Boolean(this.settings.dry_run)
+                        }
+                    );
+                } else {
+                    let response = await fetch('./print', {
+                        method: 'POST',
+                        body: pbmBlob
+                    });
 
-                if (!response.ok) {
-                    let error_data = await response.json();
-                    if (/address.+not found|Not connected/.test(error_data.details || '') ||
-                            error_data.name === 'EOFError') {
-                        this.connected = false;
-                        if (await this.searchDevices()) {
-                            if (this.connectPromise) await this.connectPromise;
-                            response = await fetch('/print', {
-                                method: 'POST',
-                                body: pbmBlob
-                            });
-                            if (!response.ok) {
-                                error_data = await response.json();
-                                Notice.error(error_data.details || error_data.name);
+                    if (!response.ok) {
+                        let error_data = await response.json();
+                        if (/address.+not found|Not connected/.test(error_data.details || '') ||
+                                error_data.name === 'EOFError') {
+                            this.connected = false;
+                            if (await this.searchDevices()) {
+                                if (this.connectPromise) await this.connectPromise;
+                                response = await fetch('./print', {
+                                    method: 'POST',
+                                    body: pbmBlob
+                                });
+                                if (!response.ok) {
+                                    error_data = await response.json();
+                                    Notice.error(error_data.details || error_data.name);
+                                    return;
+                                }
+                            } else {
+                                Notice.error('please-check-if-the-printer-is-down');
                                 return;
                             }
+                        } else if (error_data.name === 'no-available-devices-found') {
+                            Notice.warn('no-available-devices-found');
+                            return;
+                        } else if ((error_data.name || '').startsWith('Printer fault:')) {
+                            Notice.error(error_data.details || error_data.name);
+                            return;
                         } else {
-                            Notice.error('please-check-if-the-printer-is-down');
+                            ErrorHandler.report(
+                                new Error('API Failure'),
+                                JSON.stringify(error_data, undefined, 4)
+                            );
                             return;
                         }
-                    } else if (error_data.name === 'no-available-devices-found') {
-                        Notice.warn('no-available-devices-found');
-                        return;
-                    } else if ((error_data.name || '').startsWith('Printer fault:')) {
-                        Notice.error(error_data.details || error_data.name);
-                        return;
-                    } else {
-                        ErrorHandler.report(
-                            new Error('API Failure'),
-                            JSON.stringify(error_data, undefined, 4)
-                        );
-                        return;
                     }
                 }
 
@@ -1958,6 +2121,8 @@ class Main {
             }
             if (this.cancelPrintRequested) Notice.warn('print-cancelled');
             else Notice.note('finished');
+        } catch (err) {
+            Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
             this.cancelPrintRequested = false;

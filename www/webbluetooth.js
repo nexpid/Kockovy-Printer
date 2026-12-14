@@ -1,0 +1,565 @@
+`
+Cat-Printer: Pure-JS Web Bluetooth Driver (for standalone PWA / Android Chrome)
+Implements the 0x51 0x78 Cat-Printer protocol directly over navigator.bluetooth.
+`;
+
+'use strict';
+
+class WebBlePrinter {
+    static SERVICE_AE30 = '0000ae30-0000-1000-8000-00805f9b34fb';
+    static SERVICE_AF30 = '0000af30-0000-1000-8000-00805f9b34fb';
+    static CHAR_TX = '0000ae01-0000-1000-8000-00805f9b34fb';
+    static CHAR_RX = '0000ae02-0000-1000-8000-00805f9b34fb';
+    static CHAR_RX_EXTRA = '0000ae04-0000-1000-8000-00805f9b34fb';
+
+    static MODEL_PREFIXES = [
+        'GB01', 'GB02', 'GB03', 'GT01',
+        'MX05', 'MX06', 'MX08', 'MX09', 'MX10', 'MX11',
+        'PD01', 'YT01', 'SC03h', 'MXTP'
+    ];
+    static NEW_KIND_MODELS = new Set(['GB03']);
+    static PROBLEM_FEEDING_MODELS = new Set(['MX05', 'MX06', 'MX08', 'MX09', 'MX10']);
+
+    static CRC8_TABLE = new Uint8Array([
+        0x00, 0x07, 0x0e, 0x09, 0x1c, 0x1b, 0x12, 0x15, 0x38, 0x3f, 0x36, 0x31,
+        0x24, 0x23, 0x2a, 0x2d, 0x70, 0x77, 0x7e, 0x79, 0x6c, 0x6b, 0x62, 0x65,
+        0x48, 0x4f, 0x46, 0x41, 0x54, 0x53, 0x5a, 0x5d, 0xe0, 0xe7, 0xee, 0xe9,
+        0xfc, 0xfb, 0xf2, 0xf5, 0xd8, 0xdf, 0xd6, 0xd1, 0xc4, 0xc3, 0xca, 0xcd,
+        0x90, 0x97, 0x9e, 0x99, 0x8c, 0x8b, 0x82, 0x85, 0xa8, 0xaf, 0xa6, 0xa1,
+        0xb4, 0xb3, 0xba, 0xbd, 0xc7, 0xc0, 0xc9, 0xce, 0xdb, 0xdc, 0xd5, 0xd2,
+        0xff, 0xf8, 0xf1, 0xf6, 0xe3, 0xe4, 0xed, 0xea, 0xb7, 0xb0, 0xb9, 0xbe,
+        0xab, 0xac, 0xa5, 0xa2, 0x8f, 0x88, 0x81, 0x86, 0x93, 0x94, 0x9d, 0x9a,
+        0x27, 0x20, 0x29, 0x2e, 0x3b, 0x3c, 0x35, 0x32, 0x1f, 0x18, 0x11, 0x16,
+        0x03, 0x04, 0x0d, 0x0a, 0x57, 0x50, 0x59, 0x5e, 0x4b, 0x4c, 0x45, 0x42,
+        0x6f, 0x68, 0x61, 0x66, 0x73, 0x74, 0x7d, 0x7a, 0x89, 0x8e, 0x87, 0x80,
+        0x95, 0x92, 0x9b, 0x9c, 0xb1, 0xb6, 0xbf, 0xb8, 0xad, 0xaa, 0xa3, 0xa4,
+        0xf9, 0xfe, 0xf7, 0xf0, 0xe5, 0xe2, 0xeb, 0xec, 0xc1, 0xc6, 0xcf, 0xc8,
+        0xdd, 0xda, 0xd3, 0xd4, 0x69, 0x6e, 0x67, 0x60, 0x75, 0x72, 0x7b, 0x7c,
+        0x51, 0x56, 0x5f, 0x58, 0x4d, 0x4a, 0x43, 0x44, 0x19, 0x1e, 0x17, 0x10,
+        0x05, 0x02, 0x0b, 0x0c, 0x21, 0x26, 0x2f, 0x28, 0x3d, 0x3a, 0x33, 0x34,
+        0x4e, 0x49, 0x40, 0x47, 0x52, 0x55, 0x5c, 0x5b, 0x76, 0x71, 0x78, 0x7f,
+        0x6a, 0x6d, 0x64, 0x63, 0x3e, 0x39, 0x30, 0x37, 0x22, 0x25, 0x2c, 0x2b,
+        0x06, 0x01, 0x08, 0x0f, 0x1a, 0x1d, 0x14, 0x13, 0xae, 0xa9, 0xa0, 0xa7,
+        0xb2, 0xb5, 0xbc, 0xbb, 0x96, 0x91, 0x98, 0x9f, 0x8a, 0x8d, 0x84, 0x83,
+        0xde, 0xd9, 0xd0, 0xd7, 0xc2, 0xc5, 0xcc, 0xcb, 0xe6, 0xe1, 0xe8, 0xef,
+        0xfa, 0xfd, 0xf4, 0xf3
+    ]);
+
+    static isSupported() {
+        return typeof navigator !== 'undefined' && Boolean(navigator.bluetooth);
+    }
+
+    static crc8(data) {
+        let crc = 0;
+        const tbl = WebBlePrinter.CRC8_TABLE;
+        for (let i = 0; i < data.length; i++) {
+            crc = tbl[(crc ^ data[i]) & 0xff];
+        }
+        return crc & 0xff;
+    }
+
+    static reverseBits(b) {
+        b = ((b & 0b10101010) >> 1) | ((b & 0b01010101) << 1);
+        b = ((b & 0b11001100) >> 2) | ((b & 0b00110011) << 2);
+        return ((b & 0b11110000) >> 4) | ((b & 0b00001111) << 4);
+    }
+
+    static makeCommand(cmdByte, payload) {
+        const len = payload.length;
+        const out = new Uint8Array(6 + len + 2);
+        out[0] = 0x51;
+        out[1] = 0x78;
+        out[2] = cmdByte & 0xff;
+        out[3] = 0x00;
+        out[4] = len & 0xff;
+        out[5] = (len >> 8) & 0xff;
+        out.set(payload, 6);
+        out[6 + len] = WebBlePrinter.crc8(payload);
+        out[7 + len] = 0xff;
+        return out;
+    }
+
+    static resolveModel(deviceName) {
+        const name = deviceName || '';
+        let matched = '';
+        for (const prefix of WebBlePrinter.MODEL_PREFIXES) {
+            if (name.startsWith(prefix) && prefix.length > matched.length) {
+                matched = prefix;
+            }
+        }
+        return {
+            name: matched || '_ZZ00',
+            paperWidth: 384,
+            isNewKind: WebBlePrinter.NEW_KIND_MODELS.has(matched),
+            problemFeeding: WebBlePrinter.PROBLEM_FEEDING_MODELS.has(matched)
+        };
+    }
+
+    static sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    constructor() {
+        this.device = null;
+        this.server = null;
+        this.txChar = null;
+        this.rxChars = [];
+        this.model = WebBlePrinter.resolveModel('');
+        this.mtu = 180;
+        this.writeDelayMs = 12;
+        this._paused = false;
+        this._lastStatusFlags = 0;
+        this._lastStatusText = '';
+        this._noiseDir = true;
+        this._pending = [];
+        this._pendingBytes = 0;
+        this._onDisconnectCallback = null;
+        this._boundNotify = (event) => this._handleNotify(event);
+        this._boundDisconnect = () => this._handleDisconnected();
+    }
+
+    get isConnected() {
+        return Boolean(this.device && this.device.gatt && this.device.gatt.connected && this.txChar);
+    }
+
+    get deviceLabel() {
+        if (!this.device) return '';
+        return this.device.name || this.device.id || 'BLE Printer';
+    }
+
+    onDisconnect(cb) {
+        this._onDisconnectCallback = cb;
+    }
+
+    _handleDisconnected() {
+        this._paused = false;
+        this.txChar = null;
+        this.rxChars = [];
+        this.server = null;
+        if (this._onDisconnectCallback) this._onDisconnectCallback();
+    }
+
+    _handleNotify(event) {
+        const dv = event.target?.value;
+        if (!dv) return;
+        const raw = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+        let idx = 0;
+        while (idx + 8 <= raw.length) {
+            let pos = -1;
+            for (let i = idx; i + 1 < raw.length; i++) {
+                if (raw[i] === 0x51 && raw[i + 1] === 0x78) {
+                    pos = i;
+                    break;
+                }
+            }
+            if (pos === -1 || pos + 6 > raw.length) break;
+            const cmd = raw[pos + 2];
+            const dir = raw[pos + 3];
+            const payloadLen = raw[pos + 4] | (raw[pos + 5] << 8);
+            const frameEnd = pos + 6 + payloadLen + 2;
+            if (frameEnd > raw.length) break;
+            const payload = raw.subarray(pos + 6, pos + 6 + payloadLen);
+
+            if (cmd === 0xae && dir === 0x01 && payloadLen >= 1) {
+                this._paused = payload[0] !== 0x00;
+            } else if (cmd === 0xa3 && dir === 0x01 && payloadLen >= 1) {
+                const flags = payload[0];
+                const bits = [];
+                if (flags & 0x01) bits.push('NO_PAPER');
+                if (flags & 0x02) bits.push('COVER_OPEN');
+                if (flags & 0x04) bits.push('OVERHEAT');
+                if (flags & 0x08) bits.push('LOW_BATTERY');
+                this._lastStatusFlags = flags;
+                this._lastStatusText = bits.length ? bits.join(',') : 'OK';
+            }
+            idx = frameEnd;
+        }
+    }
+
+    async requestAndConnect(acceptAll = false) {
+        if (!WebBlePrinter.isSupported()) {
+            throw new Error('Web Bluetooth is not supported in this browser. Use Chrome/Edge/Brave over HTTPS.');
+        }
+        const optionalServices = [WebBlePrinter.SERVICE_AE30, WebBlePrinter.SERVICE_AF30];
+        let options;
+        if (acceptAll) {
+            options = { acceptAllDevices: true, optionalServices };
+        } else {
+            const filters = [
+                { services: [WebBlePrinter.SERVICE_AF30] },
+                { services: [WebBlePrinter.SERVICE_AE30] },
+                ...WebBlePrinter.MODEL_PREFIXES.map((namePrefix) => ({ namePrefix }))
+            ];
+            options = { filters, optionalServices };
+        }
+
+        const device = await navigator.bluetooth.requestDevice(options);
+        await this.connectDevice(device);
+        return {
+            name: device.name || 'BLE Printer',
+            address: device.id
+        };
+    }
+
+    async connectDevice(device) {
+        if (this.device && this.device !== device) {
+            await this.disconnect();
+        }
+        this.device = device;
+        this.model = WebBlePrinter.resolveModel(device.name);
+        device.removeEventListener('gattserverdisconnected', this._boundDisconnect);
+        device.addEventListener('gattserverdisconnected', this._boundDisconnect);
+
+        this.server = await device.gatt.connect();
+        let service = null;
+        try {
+            service = await this.server.getPrimaryService(WebBlePrinter.SERVICE_AE30);
+        } catch (_) {
+            service = await this.server.getPrimaryService(WebBlePrinter.SERVICE_AF30);
+        }
+
+        this.txChar = await service.getCharacteristic(WebBlePrinter.CHAR_TX);
+        this.rxChars = [];
+        for (const rxUuid of [WebBlePrinter.CHAR_RX, WebBlePrinter.CHAR_RX_EXTRA]) {
+            try {
+                const ch = await service.getCharacteristic(rxUuid);
+                ch.addEventListener('characteristicvaluechanged', this._boundNotify);
+                await ch.startNotifications();
+                this.rxChars.push(ch);
+            } catch (_) {
+                // Optional notify characteristic may not exist on all models
+            }
+        }
+        this._paused = false;
+        this._lastStatusFlags = 0;
+        this._lastStatusText = '';
+        this.mtu = 180;
+    }
+
+    async ensureConnected(acceptAll = false) {
+        if (this.isConnected) return true;
+        if (this.device) {
+            try {
+                await this.connectDevice(this.device);
+                return true;
+            } catch (_) {
+                // Fall through to picker
+            }
+        }
+        await this.requestAndConnect(acceptAll);
+        return this.isConnected;
+    }
+
+    async disconnect() {
+        for (const ch of this.rxChars) {
+            try {
+                ch.removeEventListener('characteristicvaluechanged', this._boundNotify);
+                await ch.stopNotifications();
+            } catch (_) {}
+        }
+        this.rxChars = [];
+        if (this.device && this.device.gatt && this.device.gatt.connected) {
+            try { this.device.gatt.disconnect(); } catch (_) {}
+        }
+        this.txChar = null;
+        this.server = null;
+        this._paused = false;
+    }
+
+    _queue(bytes) {
+        this._pending.push(bytes);
+        this._pendingBytes += bytes.length;
+    }
+
+    _drainPending() {
+        const merged = new Uint8Array(this._pendingBytes);
+        let offset = 0;
+        for (const arr of this._pending) {
+            merged.set(arr, offset);
+            offset += arr.length;
+        }
+        this._pending = [];
+        this._pendingBytes = 0;
+        return merged;
+    }
+
+    async _writeChunk(chunk) {
+        if (!this.txChar || !this.isConnected) {
+            throw new Error('Printer disconnected');
+        }
+        if (typeof this.txChar.writeValueWithoutResponse === 'function') {
+            await this.txChar.writeValueWithoutResponse(chunk);
+        } else {
+            await this.txChar.writeValue(chunk);
+        }
+    }
+
+    async flush(checkFaults = true) {
+        const data = this._drainPending();
+        let offset = 0;
+        while (offset < data.length) {
+            if (!this.isConnected) throw new Error('Printer disconnected during transfer');
+            if (checkFaults && this._lastStatusFlags) {
+                throw new Error(`Printer fault: ${this._lastStatusText}`);
+            }
+
+            let pauseStart = null;
+            while (this._paused) {
+                if (!this.isConnected) throw new Error('Printer disconnected while paused');
+                if (pauseStart === null) pauseStart = Date.now();
+                if (Date.now() - pauseStart > 15000) {
+                    this._paused = false;
+                    break;
+                }
+                await WebBlePrinter.sleep(50);
+            }
+
+            const end = Math.min(data.length, offset + this.mtu);
+            const chunk = data.subarray(offset, end);
+            try {
+                await this._writeChunk(chunk);
+                offset = end;
+            } catch (err) {
+                // Gracefully step down MTU if phone/OS BLE stack rejects larger writes
+                if (this.mtu > 100) {
+                    this.mtu = 100;
+                    continue;
+                } else if (this.mtu > 20) {
+                    this.mtu = 20;
+                    continue;
+                }
+                throw err;
+            }
+            if (this.writeDelayMs > 0) {
+                await WebBlePrinter.sleep(this.writeDelayMs);
+            }
+        }
+    }
+
+    async _send(bytes, checkFaults = true) {
+        this._queue(bytes);
+        if (this._pendingBytes >= this.mtu * 12) {
+            await this.flush(checkFaults);
+        }
+    }
+
+    // --- Protocol command helpers ---
+    _cmdGetState() { return WebBlePrinter.makeCommand(0xa3, new Uint8Array([0x00])); }
+    _cmdStartPrinting() { return new Uint8Array([0x51, 0x78, 0xa3, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff]); }
+    _cmdStartPrintingNew() { return new Uint8Array([0x12, 0x51, 0x78, 0xa3, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff]); }
+    _cmdApplyEnergy() { return WebBlePrinter.makeCommand(0xbe, new Uint8Array([0x01])); }
+    _cmdUpdateDevice() { return WebBlePrinter.makeCommand(0xa9, new Uint8Array([0x00])); }
+    _cmdSetDpi200() { return WebBlePrinter.makeCommand(0xa4, new Uint8Array([50])); }
+    _cmdStartLattice() {
+        return WebBlePrinter.makeCommand(0xa6, new Uint8Array([
+            0xaa, 0x55, 0x17, 0x38, 0x44, 0x5f, 0x5f, 0x5f, 0x44, 0x38, 0x2c
+        ]));
+    }
+    _cmdEndLattice() {
+        return WebBlePrinter.makeCommand(0xa6, new Uint8Array([
+            0xaa, 0x55, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17
+        ]));
+    }
+    _cmdSetSpeed(val) {
+        return WebBlePrinter.makeCommand(0xbd, new Uint8Array([Math.max(4, Math.min(255, val | 0))]));
+    }
+    _cmdSetEnergy(amount) {
+        const clamped = Math.max(0, Math.min(0xffff, amount | 0));
+        return WebBlePrinter.makeCommand(0xaf, new Uint8Array([clamped & 0xff, (clamped >> 8) & 0xff]));
+    }
+    _cmdFeedPaper(pixels) {
+        const clamped = Math.max(0, Math.min(0xffff, pixels | 0));
+        return WebBlePrinter.makeCommand(0xa1, new Uint8Array([clamped & 0xff, (clamped >> 8) & 0xff]));
+    }
+    _cmdRetractPaper(pixels) {
+        const clamped = Math.max(0, Math.min(0xffff, pixels | 0));
+        return WebBlePrinter.makeCommand(0xa0, new Uint8Array([clamped & 0xff, (clamped >> 8) & 0xff]));
+    }
+    _cmdDrawBitmap(row) {
+        const rev = new Uint8Array(row.length);
+        for (let i = 0; i < row.length; i++) rev[i] = WebBlePrinter.reverseBits(row[i]);
+        return WebBlePrinter.makeCommand(0xa2, rev);
+    }
+
+    /**
+     * Print raw packed PBM bitmap bytes (`width = 384`, `height` rows, 48 bytes/row)
+     */
+    async printBitmap(rawPbmBytes, width, height, opts = {}) {
+        const rowBytes = width >> 3;
+        const flipH = Boolean(opts.flipH || opts.flip);
+        const flipV = Boolean(opts.flipV || opts.flip);
+        const dryRun = Boolean(opts.dryRun);
+        const energy = Math.round((opts.energy ?? 64) * 0x100);
+        const speed = Math.round(opts.quality ?? 20);
+
+        // Extract rows and apply optional flip
+        let rows = new Array(height);
+        for (let r = 0; r < height; r++) {
+            const srcRow = rawPbmBytes.subarray(r * rowBytes, (r + 1) * rowBytes);
+            if (flipH) {
+                const flipped = new Uint8Array(rowBytes);
+                for (let c = 0; c < rowBytes; c++) {
+                    flipped[rowBytes - 1 - c] = WebBlePrinter.reverseBits(srcRow[c]);
+                }
+                rows[r] = flipped;
+            } else {
+                rows[r] = srcRow;
+            }
+        }
+        if (flipV) rows.reverse();
+
+        // Trim trailing pure-white rows
+        let lastInk = rows.length;
+        while (lastInk > 0) {
+            const row = rows[lastInk - 1];
+            let hasInk = false;
+            for (let i = 0; i < row.length; i++) {
+                if (row[i] !== 0) { hasInk = true; break; }
+            }
+            if (hasInk) break;
+            lastInk--;
+        }
+        if (lastInk === 0 && !dryRun) return;
+        const sendRows = dryRun ? rows : rows.slice(0, lastInk);
+
+        this._pending = [];
+        this._pendingBytes = 0;
+        this._paused = false;
+        this._lastStatusFlags = 0;
+        this._lastStatusText = '';
+
+        // Prepare & check printer status
+        this._queue(this._cmdGetState());
+        await this.flush(true);
+        await WebBlePrinter.sleep(150);
+        if (this._lastStatusFlags) {
+            throw new Error(`Printer fault: ${this._lastStatusText}`);
+        }
+
+        this._queue(this.model.isNewKind ? this._cmdStartPrintingNew() : this._cmdStartPrinting());
+        this._queue(this._cmdSetDpi200());
+        if (speed) this._queue(this._cmdSetSpeed(speed));
+        this._queue(this._cmdSetEnergy(energy));
+        this._queue(this._cmdApplyEnergy());
+        this._queue(this._cmdUpdateDevice());
+        await this.flush(true);
+
+        this._queue(this._cmdStartLattice());
+        const blankRow = new Uint8Array(rowBytes);
+        for (let i = 0; i < sendRows.length; i++) {
+            await this._send(this._cmdDrawBitmap(dryRun ? blankRow : sendRows[i]), true);
+        }
+
+        // Finish
+        this._queue(this._cmdEndLattice());
+        this._queue(this._cmdSetSpeed(8));
+        if (this.model.problemFeeding) {
+            for (let i = 0; i < 128; i++) {
+                await this._send(this._cmdDrawBitmap(blankRow), true);
+            }
+        } else {
+            this._queue(this._cmdFeedPaper(128));
+        }
+        this._queue(this._cmdGetState());
+        await this.flush(true);
+        await WebBlePrinter.sleep(200);
+    }
+
+    async playNoise({ pattern = 'buzz', speed = 8, steps = 48, oscillate = true } = {}) {
+        this._pending = [];
+        this._pendingBytes = 0;
+        this._paused = false;
+        this._lastStatusFlags = 0;
+
+        speed = Math.max(4, Math.min(60, speed | 0));
+        steps = Math.max(8, Math.min(256, steps | 0));
+
+        const move = (spd, st, forward) => {
+            this._queue(this._cmdSetSpeed(Math.max(4, Math.min(60, spd | 0))));
+            const clampedSt = Math.max(4, Math.min(256, st | 0));
+            this._queue((forward || !oscillate) ? this._cmdFeedPaper(clampedSt) : this._cmdRetractPaper(clampedSt));
+        };
+
+        this._queue(this._cmdGetState());
+        this._queue(this._cmdSetEnergy(0));
+        this._queue(this._cmdApplyEnergy());
+
+        if (pattern === 'calibrate') {
+            const scale = [40, 30, 22, 16, 12, 9, 7, 5];
+            scale.forEach((spd, idx) => move(spd, Math.max(24, Math.min(96, Math.round(1200 / spd))), idx % 2 === 0));
+        } else if (pattern === 'siren') {
+            const sweep = [6, 8, 11, 15, 20, 26, 20, 15, 11, 8];
+            sweep.forEach((spd, idx) => move(spd, Math.max(16, steps >> 1), idx % 2 === 0));
+        } else if (pattern === 'rattle') {
+            const shortSteps = Math.max(8, Math.min(24, steps >> 1));
+            for (let i = 0; i < 10; i++) move(speed, shortSteps, i % 2 === 0);
+        } else if (pattern === 'melody') {
+            const notes = [
+                [24, 24], [18, 24], [14, 24], [10, 32],
+                [14, 24], [10, 24], [7, 40], [12, 28]
+            ];
+            notes.forEach(([spd, st], idx) => move(spd, st, idx % 2 === 0));
+        } else {
+            for (let i = 0; i < 4; i++) move(speed, steps, i % 2 === 0);
+        }
+
+        this._queue(this._cmdGetState());
+        await this.flush(false);
+        await WebBlePrinter.sleep(150);
+    }
+
+    async playSequence(notes, { oscillate = true, init = false } = {}) {
+        this._pending = [];
+        this._pendingBytes = 0;
+        this._paused = false;
+
+        if (init) {
+            this._noiseDir = true;
+            this._queue(this._cmdGetState());
+            this._queue(this._cmdSetEnergy(0));
+            this._queue(this._cmdApplyEnergy());
+        }
+
+        let lastSpeed = null;
+        for (const item of notes) {
+            const pauseMs = parseInt(item.pause_ms || 0, 10) || 0;
+            if (pauseMs > 0) {
+                if (this._pendingBytes > 0) await this.flush(false);
+                await WebBlePrinter.sleep(Math.min(5000, pauseMs));
+                continue;
+            }
+            const spd = Math.max(4, Math.min(60, parseInt(item.speed || 12, 10) || 12));
+            let totalSteps = Math.max(4, Math.min(2000, parseInt(item.steps || 24, 10) || 24));
+            if (spd !== lastSpeed) {
+                this._queue(this._cmdSetSpeed(spd));
+                lastSpeed = spd;
+            }
+            while (totalSteps > 0) {
+                const chunkSteps = Math.min(totalSteps, oscillate ? 128 : 200);
+                this._queue((this._noiseDir || !oscillate) ? this._cmdFeedPaper(chunkSteps) : this._cmdRetractPaper(chunkSteps));
+                if (oscillate) this._noiseDir = !this._noiseDir;
+                totalSteps -= chunkSteps;
+                if (this._pendingBytes >= this.mtu * 12) {
+                    await this.flush(false);
+                }
+            }
+        }
+        if (this._pendingBytes > 0) {
+            await this.flush(false);
+        }
+    }
+
+    async movePaper({ direction = 'retract', steps = 80, speed = 12 } = {}) {
+        this._pending = [];
+        this._pendingBytes = 0;
+        this._paused = false;
+
+        steps = Math.max(8, Math.min(512, steps | 0));
+        speed = Math.max(4, Math.min(40, speed | 0));
+        this._queue(this._cmdSetEnergy(0));
+        this._queue(this._cmdApplyEnergy());
+        this._queue(this._cmdSetSpeed(speed));
+        this._queue(direction === 'feed' ? this._cmdFeedPaper(steps) : this._cmdRetractPaper(steps));
+        await this.flush(false);
+    }
+}

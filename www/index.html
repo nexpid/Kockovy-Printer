@@ -3,16 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#18181b">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
     <title data-i18n="cat-printer">Cat Printer</title>
-    <link rel="stylesheet" href="main.css" />
-    <link rel="icon" href="icon.svg" />
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="stylesheet" href="./main.css" />
+    <link rel="icon" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./icons/icon-192.png" />
 </head>
 <body class="hard-animation">
     <div class="app-shell">
         <header class="topbar">
             <div class="brand">
-                <img class="brand-icon" src="icon.svg" alt="" />
+                <img class="brand-icon" src="./icon.svg" alt="" />
                 <h1 id="title" data-i18n="cat-printer">Cat Printer</h1>
+                <button type="button" id="button-install-pwa" class="btn-secondary btn-xs hidden" data-i18n="install-app">Install app</button>
             </div>
             <div id="notice" role="status" aria-live="polite"></div>
         </header>
@@ -320,7 +326,7 @@
 
                     <div class="panel" id="panel-settings">
                         <div class="section">
-                            <label class="field-row">
+                            <label class="field-row" id="row-scan-time">
                                 <span class="field-label" data-i18n="scan-time-">Scan Time:</span>
                                 <div class="inline-unit">
                                     <input type="number" name="scan-time" min="1" max="15" value="4" data-key />
@@ -336,6 +342,10 @@
                                 <label class="check-pill">
                                     <input type="checkbox" name="dry-run" data-key />
                                     <span data-i18n="dry-run">Dry Run</span>
+                                </label>
+                                <label class="check-pill" id="row-web-bluetooth">
+                                    <input type="checkbox" name="use-web-bluetooth" />
+                                    <span data-i18n="web-bluetooth-mode">Use Web Bluetooth (direct from browser)</span>
                                 </label>
                             </div>
                         </div>
@@ -520,6 +530,13 @@
     </div>
 
     <div id="keyboard-shortcuts-layer"></div>
-    <script src="loader.js"></script>
+    <script defer src="./polyfill.js"></script>
+    <script defer src="./i18n-ext.js"></script>
+    <script defer src="./i18n.js"></script>
+    <script defer src="./image.js"></script>
+    <script defer src="./audio.js"></script>
+    <script defer src="./webbluetooth.js"></script>
+    <script defer src="./accessibility.js"></script>
+    <script defer src="./main.js"></script>
 </body>
 </html>
