@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'cat-printer-pwa-v1';
+const CACHE_NAME = 'cat-printer-pwa-v3';
 const CORE_ASSETS = [
     './',
     './index.html',
@@ -21,7 +21,6 @@ const CORE_ASSETS = [
     './webbluetooth.js',
     './accessibility.js',
     './main.js',
-    './loader.js',
     './about.html',
     './jslicense.html',
     './lang/list.json',

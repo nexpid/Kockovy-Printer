@@ -1130,13 +1130,22 @@ async function initI18n(current_language) {
         for (let option of language_select.children)
             if (option.value === current_language)
                 option.click();
-    } else for (let code of navigator.languages)
-        if (list[code]) for (let option of language_select.children)
-            if (option.value === code) {
-                option.setAttribute('data-default', '');
-                if (!current_language) option.click();
-                return;
+    } else {
+        for (let code of navigator.languages) {
+            const match = list[code]
+                ? code
+                : Object.keys(list).find(k => k.toLowerCase().startsWith(code.split('-')[0].toLowerCase() + '-'));
+            if (match) {
+                for (let option of language_select.children) {
+                    if (option.value === match) {
+                        option.setAttribute('data-default', '');
+                        option.click();
+                        return;
+                    }
+                }
             }
+        }
+    }
 }
 
 async function testI18n(lang) {
@@ -1421,21 +1430,31 @@ class Main {
      * Load saved config from server if available, otherwise switch to standalone PWA Web Bluetooth mode.
      */
     async loadConfig() {
-        try {
-            const resp = await fetch('./query', { method: 'POST', body: '{}' });
-            const ct = resp.headers.get('Content-Type') || '';
-            if (resp.ok && ct.includes('application/json')) {
-                this.settings = await resp.json();
-                this.hasServer = true;
-                this.useWebBluetooth = Boolean(this.settings['use_web_bluetooth']);
-                this.updateTransportUi();
-                return;
+        // Only probe Python server.py when served over plain HTTP (default port 8095 or ?server).
+        // On HTTPS (GitHub Pages / PWA) go straight to standalone Web Bluetooth + localStorage with zero /query requests.
+        const shouldProbeServer = (
+            location.protocol === 'http:' &&
+            (location.port === '8095' || location.search.includes('server'))
+        );
+        if (shouldProbeServer) {
+            try {
+                const resp = await fetch('./query', { method: 'POST', body: '{}' });
+                const ct = resp.headers.get('Content-Type') || '';
+                if (resp.ok && ct.includes('application/json')) {
+                    this.settings = await resp.json();
+                    this.hasServer = true;
+                    this.useWebBluetooth = Boolean(this.settings['use_web_bluetooth']);
+                    console.info('[Cat-Printer] Mode: Python server' + (this.useWebBluetooth ? ' + Web Bluetooth' : ' (bleak)'));
+                    this.updateTransportUi();
+                    return;
+                }
+            } catch (_) {
+                // Static host / offline PWA mode
             }
-        } catch (_) {
-            // Static host / offline PWA mode
         }
         this.hasServer = false;
         this.useWebBluetooth = true;
+        console.info('[Cat-Printer] Mode: Standalone PWA (Web Bluetooth)');
         let saved = {};
         try {
             saved = JSON.parse(localStorage.getItem(Main.STORAGE_KEY) || '{}') || {};
