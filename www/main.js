@@ -299,7 +299,11 @@ class CanvasController {
     preview;
     /** @type {HTMLCanvasElement} */
     canvas;
+    /** @type {HTMLElement} */
+    canvasGroup;
     imageUrl;
+    /** @type {HTMLImageElement | null} */
+    sourceImage;
     isImageNew;
     // this costs most of the effort. cache it
     /** @type {Uint8ClampedArray} */
@@ -310,98 +314,203 @@ class CanvasController {
     textArea;
     transparentAsWhite;
     previewPbm;
-    rotate;
+    transform;
+    _renderRaf;
+    _previewRaf;
     #height;
     #threshold;
     #energy;
     static defaultHeight = 384;
-    static defaultThreshold = 256 / 3;
+    static defaultThreshold = 86;
+    static defaultTransform() {
+        return {
+            angle: 0,
+            flipH: false,
+            flipV: false,
+            scaleX: 100,
+            scaleY: 100,
+            lockAspect: false,
+            alignX: 'center',
+            offsetX: 0,
+            offsetY: 0,
+            contrast: 0,
+            invert: false
+        };
+    }
     get threshold() {
         return this.#threshold;
     }
     set threshold(value) {
-        Ev.dispatch('#threshold', 'change', { value: this.#threshold = value });
+        this.#threshold = value;
+        const input = document.querySelector('[name="threshold"]');
+        if (input && parseInt(input.value) !== Math.round(value)) {
+            input.value = Math.round(value);
+        }
+        this.updateSliderOutput('threshold', Math.round(value));
     }
     get energy() {
         return this.#energy;
     }
     set energy(value) {
-        Ev.dispatch('#energy', 'change', { value: this.#energy = value });
+        this.#energy = value;
+        const input = document.querySelector('[name="energy"]');
+        if (input && parseInt(input.value) !== Math.round(value)) {
+            input.value = Math.round(value);
+        }
+        this.updateSliderOutput('energy', Math.round(value));
     }
     get height() {
         return this.#height;
     }
     set height(value) {
         this.canvas.height = this.preview.height = this.#height = value;
+        this.updateDimensionsBadge();
     }
     constructor() {
         this.preview = document.getElementById('preview');
         this.canvas = document.getElementById('canvas');
+        this.canvasGroup = document.querySelector('.canvas-group');
         this.controls = document.getElementById('control-overlay');
+        this.dimensionsBadge = document.getElementById('paper-dimensions');
+        this.btnCompare = document.getElementById('button-compare');
+        this.btnReplace = document.getElementById('button-replace-image');
         this.textSize = document.getElementById("text-size");
         this.textFont = document.getElementById("text-font");
         this.textArea = document.getElementById("insert-text-area");
         this.wrapBySpace = document.querySelector('input[name="wrap-words-by-spaces"]');
+        this.transform = CanvasController.defaultTransform();
+        this._renderRaf = null;
+        this._previewRaf = null;
+        this.sourceImage = null;
         this.height = CanvasController.defaultHeight;
         this.imageUrl = null;
         this.textAlign = "left";
-        this.rotate = false;
         this.isImageNew = true;
         this.grayscaleCache = null;
-        
-        for (let elem of document.querySelectorAll("input[name=text-align]")){
+
+        for (let elem of document.querySelectorAll("input[name=text-align]")) {
             if (elem.checked) { this.textAlign = elem.value; }
         }
 
+        // Drag & drop across entire window
+        let dragDepth = 0;
         const prevent_default = (event) => {
             event.preventDefault();
             return false;
-        }
-
-        this.canvas.addEventListener('dragover', prevent_default);
-        this.canvas.addEventListener('dragenter', prevent_default);
-        this.canvas.addEventListener('drop', (event) => {
-            if (event.dataTransfer?.files[0]?.type.split("/")[0] == "text") {
+        };
+        document.body.addEventListener('dragenter', (event) => {
+            event.preventDefault();
+            dragDepth++;
+            document.body.classList.add('drag-over');
+        });
+        document.body.addEventListener('dragleave', (event) => {
+            event.preventDefault();
+            dragDepth = Math.max(0, dragDepth - 1);
+            if (dragDepth === 0) document.body.classList.remove('drag-over');
+        });
+        document.body.addEventListener('dragover', prevent_default);
+        document.body.addEventListener('drop', (event) => {
+            dragDepth = 0;
+            document.body.classList.remove('drag-over');
+            const files = event.dataTransfer?.files;
+            if (!files || !files.length) return prevent_default(event);
+            const first = files[0];
+            if (first.type.startsWith("audio/") || /\.(mp3|wav|ogg|m4a|flac)$/i.test(first.name || "")) {
+                if (typeof main !== 'undefined' && main && typeof main.loadAudioFile === 'function') {
+                    Panel('panel-noise');
+                    const mp3Radio = document.querySelector('input[name="noise-submode"][value="mp3"]');
+                    if (mp3Radio) {
+                        mp3Radio.checked = true;
+                        mp3Radio.dispatchEvent(new Event('change'));
+                    }
+                    main.loadAudioFile(first);
+                }
+            } else if (first.type.split("/")[0] === "text") {
                 let file_reader = new FileReader();
                 file_reader.onload = () => {
-                    this.textArea.value = file_reader.result; 
+                    this.textArea.value = file_reader.result;
                     Dialog.alert("#text-input", () => this.insertText(this.textArea.value));
                 };
-                file_reader.readAsText(event.dataTransfer.files[0]);
+                file_reader.readAsText(first);
             } else {
-                this.useFiles(event.dataTransfer.files);
+                this.useFiles(files);
             }
             return prevent_default(event);
         });
+
         document.body.addEventListener('paste', (event) => {
-            const items = event.clipboardData.items;
+            const items = event.clipboardData?.items || [];
             for (let i = 0; i < items.length; i++) {
                 if (items[i].kind === 'file' && items[i].type.startsWith('image/')) {
                     const file = items[i].getAsFile();
                     const reader = new FileReader();
-    
                     reader.onload = (e) => {
-                        const imageUrl = e.target.result;
-                        this.putImage(imageUrl);
-                        this.imageUrl = imageUrl;
-                        this.controls.classList.add('hidden');
+                        this.loadImageUrl(e.target.result);
                     };
-    
                     reader.readAsDataURL(file);
                     event.preventDefault();
+                    break;
                 }
             }
         });
-        
+
+        // Hold-to-compare original image
+        if (this.btnCompare && this.canvasGroup) {
+            const showOrig = () => this.canvasGroup.classList.add('show-original');
+            const hideOrig = () => this.canvasGroup.classList.remove('show-original');
+            this.btnCompare.addEventListener('pointerdown', showOrig);
+            window.addEventListener('pointerup', hideOrig);
+            this.btnCompare.addEventListener('pointerleave', hideOrig);
+            this.btnCompare.addEventListener('blur', hideOrig);
+        }
+        const imageFileInput = document.getElementById('image-file-input');
+        if (imageFileInput) {
+            imageFileInput.addEventListener('change', () => {
+                if (imageFileInput.files && imageFileInput.files.length) {
+                    this.useFiles(imageFileInput.files);
+                    imageFileInput.value = '';
+                }
+            });
+        }
+
+        // Drag-to-pan on preview when zoomed > 100%
+        if (this.canvasGroup) {
+            let panning = false;
+            let startX = 0, startY = 0, origOffsetX = 0, origOffsetY = 0;
+            this.canvasGroup.addEventListener('pointerdown', (e) => {
+                if (!this.sourceImage || this.transform.scaleX <= 100) return;
+                panning = true;
+                startX = e.clientX;
+                startY = e.clientY;
+                origOffsetX = this.transform.offsetX;
+                origOffsetY = this.transform.offsetY;
+                this.canvasGroup.classList.add('panning');
+                this.canvasGroup.setPointerCapture(e.pointerId);
+            });
+            this.canvasGroup.addEventListener('pointermove', (e) => {
+                if (!panning) return;
+                const scale = this.canvas.width / (this.canvasGroup.clientWidth || this.canvas.width);
+                this.transform.offsetX = Math.round(origOffsetX + (e.clientX - startX) * scale);
+                this.transform.offsetY = Math.round(origOffsetY + (e.clientY - startY) * scale);
+                this.scheduleRender();
+            });
+            const endPan = () => {
+                if (!panning) return;
+                panning = false;
+                this.canvasGroup.classList.remove('panning');
+            };
+            this.canvasGroup.addEventListener('pointerup', endPan);
+            this.canvasGroup.addEventListener('pointercancel', endPan);
+        }
+
         this.textArea.style["font-size"] = this.textSize.value + "px";
         this.textArea.style["font-family"] = this.textFont.value;
         this.textArea.style["word-break"] = this.wrapBySpace.checked ? "break-word" : "break-all";
 
         Ev.put('[name="algo"]'  , 'change', (event) => this.useAlgorithm(event.currentTarget.value), this);
-        Ev.put('#insert-picture', 'click' , () => this.useFiles(), this);
         Ev.put('#insert-text'   , 'click' , () => Dialog.alert("#text-input", () => this.insertText(this.textArea.value)));
-        Ev.put('#text-size'     , 'change', () => this.textArea.style["font-size"] = this.textSize.value + "px"); 
-        Ev.put('#text-font'     , 'change', () => this.textArea.style["font-family"] = this.textFont.value); 
+        Ev.put('#text-size'     , 'change', () => this.textArea.style["font-size"] = this.textSize.value + "px");
+        Ev.put('#text-font'     , 'change', () => this.textArea.style["font-family"] = this.textFont.value);
         Ev.put('input[name="text-align"]', 'change', (event) => {
             this.textAlign = event.currentTarget.value;
             this.textArea.style["text-align"] = this.textAlign;
@@ -410,42 +519,315 @@ class CanvasController {
             () => this.textArea.style["word-break"] = this.wrapBySpace.checked ? "break-word" : "break-all");
         Ev.put('#button-preview'   , 'click', this.activatePreview , this);
         Ev.put('#button-reset'     , 'click', this.reset           , this);
-        Ev.put('#canvas-expand'    , 'click', this.expand          , this);
-        Ev.put('#canvas-crop'      , 'click', this.crop            , this);
-        Ev.put('[name="rotate"]'   , 'change', e => this.setRotate(e.currentTarget.checked), this);
 
-        Ev.put('[name="threshold"]', 'change', (event) => {
-            this.threshold = parseInt(event.currentTarget.value);
-            // it's really new
+        // Brightness (threshold) live + change
+        const thresholdInput = document.querySelector('[name="threshold"]');
+        const onThreshold = (val) => {
+            this.#threshold = parseInt(val);
+            this.updateSliderOutput('threshold', this.#threshold);
             this.isImageNew = true;
-            this.activatePreview();
-        }, this);
-        Ev.put('[name="energy"]', 'change', (event) => {
-            this.energy = parseInt(event.currentTarget.value);
-            this.visualEnergy(this.energy);
-        }, this);
+            this.schedulePreview();
+        };
+        if (thresholdInput) {
+            thresholdInput.addEventListener('input', (e) => onThreshold(e.currentTarget.value));
+            thresholdInput.addEventListener('dblclick', () => {
+                thresholdInput.value = CanvasController.defaultThreshold;
+                onThreshold(thresholdInput.value);
+                thresholdInput.dispatchEvent(new Event('change'));
+            });
+        }
+        Ev.put('[name="threshold"]', 'change', (event) => onThreshold(event.currentTarget.value), this);
+
+        // Energy live + change
+        const energyInput = document.querySelector('[name="energy"]');
+        const onEnergy = (val) => {
+            this.#energy = parseInt(val);
+            this.updateSliderOutput('energy', this.#energy);
+            this.visualEnergy(this.#energy);
+        };
+        if (energyInput) {
+            energyInput.addEventListener('input', (e) => onEnergy(e.currentTarget.value));
+        }
+        Ev.put('[name="energy"]', 'change', (event) => onEnergy(event.currentTarget.value), this);
+
+        // Quality output readout
+        const qualityInput = document.querySelector('[name="quality"]');
+        if (qualityInput) {
+            const syncQ = () => this.updateSliderOutput('quality', qualityInput.value);
+            qualityInput.addEventListener('input', syncQ);
+            qualityInput.addEventListener('change', syncQ);
+            syncQ();
+        }
+
+        // Transparent as white
         Ev.put('[name="transparent-as-white"]', 'change', (event) => {
             this.transparentAsWhite = event.currentTarget.checked;
-            this.isImageNew = true;
-            this.activatePreview();
+            if (this.sourceImage) this.scheduleRender();
+            else {
+                this.isImageNew = true;
+                this.activatePreview();
+            }
         }, this);
+
+        // Contrast & invert
+        const contrastInput = document.querySelector('[name="contrast"]');
+        if (contrastInput) {
+            const onContrast = (val) => {
+                this.transform.contrast = parseInt(val);
+                this.updateSliderOutput('contrast', `${this.transform.contrast}%`);
+                this.scheduleRender();
+            };
+            contrastInput.addEventListener('input', (e) => onContrast(e.currentTarget.value));
+            contrastInput.addEventListener('dblclick', () => {
+                contrastInput.value = 0;
+                onContrast(0);
+            });
+        }
+        const invertInput = document.querySelector('[name="invert-colors"]');
+        if (invertInput) {
+            invertInput.addEventListener('change', (e) => {
+                this.transform.invert = e.currentTarget.checked;
+                this.scheduleRender();
+            });
+        }
+
+        // Transform controls: rotate, flip, resize, stretch, align
+        const angleInput = document.querySelector('[name="rotate-angle"]');
+        const angleNumInput = document.querySelector('[name="rotate-angle-num"]');
+        const scaleXInput = document.querySelector('[name="scale-x"]');
+        const scaleXNumInput = document.querySelector('[name="scale-x-num"]');
+        const scaleYInput = document.querySelector('[name="scale-y"]');
+        const scaleYNumInput = document.querySelector('[name="scale-y-num"]');
+        const lockAspectInput = document.querySelector('[name="lock-aspect"]');
+        const btnRotCcw = document.getElementById('rot-ccw');
+        const btnRotCw = document.getElementById('rot-cw');
+        const btnFlipH = document.getElementById('flip-h');
+        const btnFlipV = document.getElementById('flip-v');
+        const btnTransformReset = document.getElementById('transform-reset');
+
+        const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+        const normalizeAngle = (deg) => {
+            let a = ((deg + 180) % 360 + 360) % 360 - 180;
+            return a === -180 ? 180 : a;
+        };
+        const setAngle = (deg) => {
+            if (!Number.isFinite(deg)) return;
+            this.transform.angle = normalizeAngle(Math.round(deg));
+            if (angleInput) angleInput.value = this.transform.angle;
+            if (angleNumInput) angleNumInput.value = this.transform.angle;
+            this.scheduleRender();
+        };
+
+        if (btnRotCcw) btnRotCcw.addEventListener('click', () => setAngle(this.transform.angle - 90));
+        if (btnRotCw) btnRotCw.addEventListener('click', () => setAngle(this.transform.angle + 90));
+        if (angleInput) {
+            angleInput.addEventListener('input', (e) => setAngle(parseInt(e.currentTarget.value)));
+            angleInput.addEventListener('dblclick', () => setAngle(0));
+        }
+        if (angleNumInput) {
+            angleNumInput.addEventListener('input', (e) => {
+                const v = parseInt(e.currentTarget.value);
+                if (!Number.isNaN(v)) setAngle(clamp(v, -180, 180));
+            });
+            angleNumInput.addEventListener('blur', () => {
+                angleNumInput.value = this.transform.angle;
+            });
+        }
+
+        if (btnFlipH) {
+            btnFlipH.addEventListener('click', () => {
+                this.transform.flipH = !this.transform.flipH;
+                btnFlipH.classList.toggle('active', this.transform.flipH);
+                this.scheduleRender();
+            });
+        }
+        if (btnFlipV) {
+            btnFlipV.addEventListener('click', () => {
+                this.transform.flipV = !this.transform.flipV;
+                btnFlipV.classList.toggle('active', this.transform.flipV);
+                this.scheduleRender();
+            });
+        }
+
+        if (lockAspectInput) {
+            lockAspectInput.addEventListener('change', (e) => {
+                this.transform.lockAspect = e.currentTarget.checked;
+            });
+        }
+
+        const applyScaleX = (val, syncNum = true) => {
+            if (!Number.isFinite(val)) return;
+            const nextX = clamp(Math.round(val), 10, 800);
+            if (this.transform.lockAspect) {
+                const ratio = this.transform.scaleX > 0 ? this.transform.scaleY / this.transform.scaleX : 1;
+                const nextY = clamp(Math.round(nextX * ratio), 10, 800);
+                this.transform.scaleY = nextY;
+                if (scaleYInput) scaleYInput.value = clamp(nextY, 15, 250);
+                if (scaleYNumInput) scaleYNumInput.value = nextY;
+            }
+            this.transform.scaleX = nextX;
+            if (nextX <= 100) {
+                this.transform.offsetX = 0;
+                this.transform.offsetY = 0;
+            }
+            if (scaleXInput) scaleXInput.value = clamp(nextX, 15, 250);
+            if (syncNum && scaleXNumInput) scaleXNumInput.value = nextX;
+            this.scheduleRender();
+        };
+
+        const applyScaleY = (val, syncNum = true) => {
+            if (!Number.isFinite(val)) return;
+            const nextY = clamp(Math.round(val), 10, 800);
+            if (this.transform.lockAspect) {
+                const ratio = this.transform.scaleY > 0 ? this.transform.scaleX / this.transform.scaleY : 1;
+                const nextX = clamp(Math.round(nextY * ratio), 10, 800);
+                this.transform.scaleX = nextX;
+                if (scaleXInput) scaleXInput.value = clamp(nextX, 15, 250);
+                if (scaleXNumInput) scaleXNumInput.value = nextX;
+            }
+            this.transform.scaleY = nextY;
+            if (scaleYInput) scaleYInput.value = clamp(nextY, 15, 250);
+            if (syncNum && scaleYNumInput) scaleYNumInput.value = nextY;
+            this.scheduleRender();
+        };
+
+        if (scaleXInput) {
+            scaleXInput.addEventListener('input', (e) => applyScaleX(parseInt(e.currentTarget.value), true));
+            scaleXInput.addEventListener('dblclick', () => {
+                if (this.transform.lockAspect) {
+                    this.transform.scaleY = 100;
+                    if (scaleYInput) scaleYInput.value = 100;
+                    if (scaleYNumInput) scaleYNumInput.value = 100;
+                }
+                this.transform.scaleX = 100;
+                this.transform.offsetX = 0;
+                this.transform.offsetY = 0;
+                scaleXInput.value = 100;
+                if (scaleXNumInput) scaleXNumInput.value = 100;
+                this.scheduleRender();
+            });
+        }
+        if (scaleXNumInput) {
+            scaleXNumInput.addEventListener('input', (e) => {
+                const v = parseInt(e.currentTarget.value);
+                if (!Number.isNaN(v) && v >= 10) applyScaleX(v, false);
+            });
+            scaleXNumInput.addEventListener('change', (e) => {
+                const v = parseInt(e.currentTarget.value);
+                applyScaleX(Number.isNaN(v) ? 100 : v, true);
+            });
+            scaleXNumInput.addEventListener('blur', () => {
+                scaleXNumInput.value = this.transform.scaleX;
+            });
+        }
+
+        if (scaleYInput) {
+            scaleYInput.addEventListener('input', (e) => applyScaleY(parseInt(e.currentTarget.value), true));
+            scaleYInput.addEventListener('dblclick', () => {
+                if (this.transform.lockAspect) {
+                    this.transform.scaleX = 100;
+                    if (scaleXInput) scaleXInput.value = 100;
+                    if (scaleXNumInput) scaleXNumInput.value = 100;
+                }
+                this.transform.scaleY = 100;
+                scaleYInput.value = 100;
+                if (scaleYNumInput) scaleYNumInput.value = 100;
+                this.scheduleRender();
+            });
+        }
+        if (scaleYNumInput) {
+            scaleYNumInput.addEventListener('input', (e) => {
+                const v = parseInt(e.currentTarget.value);
+                if (!Number.isNaN(v) && v >= 10) applyScaleY(v, false);
+            });
+            scaleYNumInput.addEventListener('change', (e) => {
+                const v = parseInt(e.currentTarget.value);
+                applyScaleY(Number.isNaN(v) ? 100 : v, true);
+            });
+            scaleYNumInput.addEventListener('blur', () => {
+                scaleYNumInput.value = this.transform.scaleY;
+            });
+        }
+
+        for (const radio of document.querySelectorAll('input[name="align-x"]')) {
+            radio.addEventListener('change', (e) => {
+                if (e.currentTarget.checked) {
+                    this.transform.alignX = e.currentTarget.value;
+                    this.scheduleRender();
+                }
+            });
+        }
+
+        if (btnTransformReset) {
+            btnTransformReset.addEventListener('click', () => {
+                this.resetTransform();
+                if (this.sourceImage) this.renderImage();
+            });
+        }
+    }
+    updateSliderOutput(name, text) {
+        const out = document.querySelector(`output.slider-value[data-for="${name}"]`);
+        if (out) out.textContent = String(text);
+    }
+    updateDimensionsBadge() {
+        if (!this.dimensionsBadge) return;
+        const w = this.canvas.width;
+        const h = this.canvas.height;
+        const cm = (h / 80).toFixed(1);
+        this.dimensionsBadge.textContent = `${w} × ${h} px · ${cm} cm`;
+    }
+    syncTransformInputs() {
+        const t = this.transform;
+        const setVal = (sel, val) => {
+            const el = document.querySelector(sel);
+            if (el) el.value = val;
+        };
+        setVal('[name="rotate-angle"]', t.angle);
+        setVal('[name="rotate-angle-num"]', t.angle);
+        setVal('[name="scale-x"]', Math.max(15, Math.min(250, t.scaleX)));
+        setVal('[name="scale-x-num"]', t.scaleX);
+        setVal('[name="scale-y"]', Math.max(15, Math.min(250, t.scaleY)));
+        setVal('[name="scale-y-num"]', t.scaleY);
+        setVal('[name="contrast"]', t.contrast);
+        this.updateSliderOutput('contrast', `${t.contrast}%`);
+        const lockEl = document.querySelector('[name="lock-aspect"]');
+        if (lockEl) lockEl.checked = t.lockAspect;
+        const invEl = document.querySelector('[name="invert-colors"]');
+        if (invEl) invEl.checked = t.invert;
+        const btnFlipH = document.getElementById('flip-h');
+        const btnFlipV = document.getElementById('flip-v');
+        if (btnFlipH) btnFlipH.classList.toggle('active', t.flipH);
+        if (btnFlipV) btnFlipV.classList.toggle('active', t.flipV);
+        const alignEl = document.querySelector(`input[name="align-x"][value="${t.alignX}"]`);
+        if (alignEl) alignEl.checked = true;
+    }
+    resetTransform() {
+        this.transform = CanvasController.defaultTransform();
+        this.syncTransformInputs();
+    }
+    scheduleRender() {
+        if (!this.sourceImage) return;
+        if (this._renderRaf) return;
+        this._renderRaf = requestAnimationFrame(() => {
+            this._renderRaf = null;
+            this.renderImage();
+        });
+    }
+    schedulePreview() {
+        if (!this.imageUrl) return;
+        if (this._previewRaf) return;
+        this._previewRaf = requestAnimationFrame(() => {
+            this._previewRaf = null;
+            this.activatePreview();
+        });
     }
     useAlgorithm(name) {
         this.algorithm = name;
-        // Ev.dispatch('[name="algo"]', 'change', { value: name });
-        Ev.dispatch('[name="threshold"]', 'change', { value: CanvasController.defaultThreshold });
-        Ev.dispatch('[name="energy"]', 'change', { value: (name == 'algo-direct' ? 96 : 68) });
+        this.threshold = CanvasController.defaultThreshold;
+        this.energy = (name == 'algo-direct' ? 96 : 64);
+        this.visualEnergy(this.energy);
+        this.isImageNew = true;
         this.activatePreview();
-    }
-    expand(length = CanvasController.defaultHeight) {
-        this.height += length;
-    }
-    crop() {
-        // STUB
-    }
-    setRotate(value) {
-        this.rotate = value;
-        if (this.imageUrl !== null) this.putImage(this.imageUrl);
     }
     visualEnergy(amount) {
         let rate = amount / 256;
@@ -489,49 +871,105 @@ class CanvasController {
         context_p.putImageData(new ImageData(rgba, w, h), 0, 0);
         this.isImageNew = false;
     }
+    renderImage() {
+        const img = this.sourceImage;
+        if (!img) return;
+        const canvas = this.canvas;
+        const ctx = canvas.getContext('2d');
+        const t = this.transform;
+        const paperW = canvas.width;
+        const sw = img.naturalWidth || img.width;
+        const sh = img.naturalHeight || img.height;
+        if (!sw || !sh) return;
+
+        const rad = t.angle * Math.PI / 180;
+        const cos = Math.abs(Math.cos(rad));
+        const sin = Math.abs(Math.sin(rad));
+        const rotW = sw * cos + sh * sin;
+        const rotH = sw * sin + sh * cos;
+
+        const baseScale = paperW / rotW;
+        const baseH = rotH * baseScale;
+        const sx = t.scaleX / 100;
+        const sy = t.scaleY / 100;
+
+        // Pure non-cropping stretch & resize:
+        // - scaleX <= 100%: shrinks width on paper (aligned left/center/right), scaleY stretches height.
+        // - scaleX > 100%: stretches horizontally by fitting the sx:sy ratio into full 384px paper width without cropping.
+        let effSx = sx;
+        let effSy = sy;
+        if (sx > 1.0) {
+            effSx = 1.0;
+            effSy = sy / sx;
+        }
+
+        const drawW = Math.max(8, Math.round(paperW * effSx));
+        const drawH = Math.max(16, Math.min(12000, Math.round(baseH * effSy)));
+
+        this.height = drawH;
+        ctx.save();
+        ctx.clearRect(0, 0, paperW, drawH);
+        if (this.transparentAsWhite) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, paperW, drawH);
+        }
+
+        let cx;
+        if (drawW < paperW) {
+            if (t.alignX === 'left') cx = drawW / 2;
+            else if (t.alignX === 'right') cx = paperW - drawW / 2;
+            else cx = paperW / 2;
+        } else {
+            cx = paperW / 2;
+        }
+        const cy = drawH / 2;
+
+        if (this.canvasGroup) {
+            this.canvasGroup.classList.remove('pannable');
+        }
+
+        ctx.translate(cx, cy);
+        ctx.scale(effSx * (t.flipH ? -1 : 1), effSy * (t.flipV ? -1 : 1));
+        ctx.rotate(rad);
+
+        const filters = [];
+        if (t.contrast !== 0) filters.push(`contrast(${Math.max(10, 100 + t.contrast)}%)`);
+        if (t.invert) filters.push('invert(100%)');
+        ctx.filter = filters.length ? filters.join(' ') : 'none';
+
+        const fitW = sw * baseScale;
+        const fitH = sh * baseScale;
+        ctx.drawImage(img, -fitW / 2, -fitH / 2, fitW, fitH);
+        ctx.restore();
+
+        this.isImageNew = true;
+        this.activatePreview();
+    }
+    loadImageUrl(url, resetEdits = true) {
+        this.imageUrl = url;
+        if (resetEdits) this.resetTransform();
+        this.putImage(url);
+        this.controls.classList.add('hidden');
+        if (this.btnCompare) this.btnCompare.classList.remove('hidden');
+        if (this.btnReplace) this.btnReplace.classList.remove('hidden');
+    }
     putImage(url) {
-        let before = document.createElement('canvas');
-        let b_ctx = before.getContext('2d');
-        let img = document.getElementById('img');
-        img.src = ''; // trigger some dumb browser
-        img.src = url;
-        img.addEventListener('load', () => {
-            let canvas = this.canvas;
-            let ctx = canvas.getContext('2d');
-            if (this.rotate) {
-                let w = canvas.width;
-                let h = this.height = Math.floor(canvas.width * img.width / img.height);
-                before.width = h, before.height = w;
-                b_ctx.drawImage(img, 0, 0, h, w);
-                let data = new ImageData(
-                    new Uint8ClampedArray(
-                        rotateRgba(
-                            new Uint32Array(
-                                b_ctx.getImageData(0, 0, h, w).data.buffer
-                            ), w, h
-                        ).buffer
-                    ), w, h
-                );
-                ctx.putImageData(data, 0, 0);
-            } else {
-                this.height = Math.floor(canvas.width * img.height / img.width);
-                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            }
-            this.crop();
-            this.isImageNew = true;
-            this.activatePreview();
+        const img = document.getElementById('img');
+        img.onload = () => {
+            this.sourceImage = img;
+            this.renderImage();
             hint('#button-print');
-        }, { once: true });
+        };
+        img.src = '';
+        img.src = url;
     }
     useFiles(files) {
         const use_files = (files) => {
             let file = files[0];
             if (!file) return;
             let url = URL.createObjectURL(file);
-            this.imageUrl = url;
-            this.putImage(url);
-            this.controls.classList.add('hidden');
-        }
+            this.loadImageUrl(url, true);
+        };
         if (files) { use_files(files); return; }
         document.querySelectorAll('.dummy').forEach(e => e.remove());
         let input = document.createElement('input');
@@ -547,109 +985,95 @@ class CanvasController {
     insertText(text) {
         if (text == null || text.trim() == "") { return false; }
 
-        const text_size = parseInt(this.textSize.value);
+        const text_size = parseInt(this.textSize.value) || 24;
         const text_font = this.textFont.value;
-        const y_step = text_size;
-        
-        const ctx = this.canvas.getContext("2d");
+        const y_step = Math.round(text_size * 1.2);
+
+        const tempCanvas = document.createElement('canvas');
+        tempCanvas.width = this.canvas.width;
+        const ctx = tempCanvas.getContext("2d");
         let canvas_font = text_size + "px " + text_font;
-        const max_width = this.canvas.width - 10;
-        
-        // Use Word Wrap to split the text over multiple lines
+        const padding = 8;
+        const max_width = tempCanvas.width - padding * 2;
+
         let lines = [];
-        // Calculate the aproximate maximum length of a string
-        // taking font and text size in account
-        const get_max_chars_per_line = (text, ctx) => { 
-            let text_width = ctx.measureText(text).width;
-            let textIndex = max_width / text_width;
-            
-            if (textIndex > 1) { return text.length}
-            return Math.floor(textIndex * text.length); 
-        }
-        
-        // Wrap the text if it does not fit on a single line
-        const wrap_text = (text, max_length) => {
-            let split_pos = max_length;
-            let newline_index = text.indexOf("\n");
-            if (newline_index > 0 && newline_index < max_length) {
-                return [text.slice(0, newline_index), text.slice(newline_index, text.length)];
-            }
-
-            if (this.wrapBySpace.checked) {
-                split_pos = text.lastIndexOf(" ", max_length);
-                if (split_pos <= 0) { split_pos = max_length; }
-            }
-
-            return [text.slice(0, split_pos), text.slice(split_pos, text.length)];
-        }
-        
         ctx.font = canvas_font;
-        while (ctx.measureText(text).width > max_width) {
-            let line;
-            let max_chars = get_max_chars_per_line(text, ctx);
-            if (max_chars == 0) { 
-                lines.push(text.slice(0, 1));
-                text = text.slice(1, text.length);
+        for (let paragraph of text.split("\n")) {
+            if (!paragraph) {
+                lines.push("");
                 continue;
             }
-            [line, text] = wrap_text(text, max_chars);
-            lines.push(line);
-        }
-        
-        for (let split of text.split("\n")) {
-            lines.push(split);
-        }
-
-        this.height = (lines.length * y_step) + (y_step / 2);
-        ctx.font = canvas_font; // Setting this.height resets the font.
-
-        let y_pos = y_step;
-        for (let line of lines) {
-            let x_pos = 0;
-             // Text-alignment
-            if (this.textAlign.value == "right") {
-                x_pos = Math.max(max_width - ctx.measureText(line).width, 0)
-            } else if (this.textAlign.value == "center") {
-                x_pos = Math.max(max_width - ctx.measureText(line).width, 0) / 2;
+            let remaining = paragraph;
+            while (ctx.measureText(remaining).width > max_width) {
+                let lo = 1, hi = remaining.length;
+                while (lo < hi) {
+                    let mid = Math.ceil((lo + hi) / 2);
+                    if (ctx.measureText(remaining.slice(0, mid)).width <= max_width) lo = mid;
+                    else hi = mid - 1;
+                }
+                let split_pos = lo;
+                if (this.wrapBySpace.checked) {
+                    let space_pos = remaining.lastIndexOf(" ", split_pos);
+                    if (space_pos > 0) split_pos = space_pos;
+                }
+                lines.push(remaining.slice(0, split_pos).trimEnd());
+                remaining = remaining.slice(split_pos).trimStart();
             }
-            
-            ctx.fillText(line, x_pos, y_pos); 
+            lines.push(remaining);
+        }
+
+        tempCanvas.height = Math.max(y_step * 2, lines.length * y_step + padding * 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
+        ctx.fillStyle = "#000000";
+        ctx.font = canvas_font;
+        ctx.textBaseline = "top";
+
+        let y_pos = padding;
+        for (let line of lines) {
+            let x_pos = padding;
+            const lw = ctx.measureText(line).width;
+            if (this.textAlign === "right") {
+                x_pos = Math.max(tempCanvas.width - padding - lw, padding);
+            } else if (this.textAlign === "center") {
+                x_pos = Math.max((tempCanvas.width - lw) / 2, padding);
+            }
+            ctx.fillText(line, x_pos, y_pos);
             y_pos += y_step;
         }
 
-        this.crop();
-
         this.useAlgorithm('algo-direct');
-        this.threshold = 16;
-
-        this.setRotate(false);
-        this.putImage(this.imageUrl = this.canvas.toDataURL());
-
-        this.controls.classList.add('hidden');
-
+        this.threshold = 128;
+        this.loadImageUrl(tempCanvas.toDataURL(), true);
         hint('#button-print');
         return true;
     }
     reset() {
-        let canvas = this.canvas;
-        canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-        canvas.height = CanvasController.defaultHeight;
-        this.isImageNew = true;
-        this.activatePreview();
+        this.sourceImage = null;
         this.imageUrl = null;
+        this.resetTransform();
+        this.height = CanvasController.defaultHeight;
+        this.canvas.getContext('2d').clearRect(0, 0, this.canvas.width, this.canvas.height);
+        this.preview.getContext('2d').clearRect(0, 0, this.preview.width, this.preview.height);
+        this.isImageNew = true;
+        this.grayscaleCache = null;
+        this.previewPbm = null;
+        if (this.canvasGroup) {
+            this.canvasGroup.classList.remove('pannable', 'panning', 'show-original');
+        }
         this.controls.classList.remove('hidden');
-        
-        // Reset hinted button
-        for (let elem of document.getElementsByClassName("hint")) {
+        if (this.btnCompare) this.btnCompare.classList.add('hidden');
+        if (this.btnReplace) this.btnReplace.classList.add('hidden');
+
+        for (let elem of Array.from(document.getElementsByClassName("hint"))) {
             elem.classList.remove("hint");
         }
     }
-    
+
     makePbm() {
         let blob = new Blob([`P4\n${this.canvas.width} ${this.canvas.height}\n`, this.previewPbm]);
         return blob;
     }
-    
 }
 
 /** Global variable indicating current language */
@@ -666,7 +1090,7 @@ function applyI18nToDom(doc) {
         translated_string = i18n(i18n_data);
         if (translated_string === i18n_data) return;
         // element.innerText = translated_string;
-        if (element.firstChild.textContent !== translated_string)
+        if (element.firstChild && element.firstChild.textContent !== translated_string)
             element.firstChild.textContent = translated_string;
     });
 }
@@ -744,6 +1168,9 @@ class Main {
     allowSet;
     devices;
     connected;
+    connectPromise;
+    isPrinting;
+    cancelPrintRequested;
     constructor() {
         this.allowSet = false;
         this.testUnknownDevice = false;
@@ -752,6 +1179,9 @@ class Main {
         this.selectorMap = {};
         this.devices = [];
         this.connected = false;
+        this.connectPromise = null;
+        this.isPrinting = false;
+        this.cancelPrintRequested = false;
         // window.addEventListener('unload', () => this.exit());
         /** @type {HTMLIFrameElement} */
         let iframe = document.getElementById('frame');
@@ -770,10 +1200,31 @@ class Main {
         });
 
         this.canvasController = new CanvasController();
+        this.audioEngine = typeof PrinterAudioEngine === 'function' ? new PrinterAudioEngine() : null;
 
         Ev.put('#button-exit'     , 'click', () => this.exit(false), this);
         Ev.put('#button-print'    , 'click', this.print, this);
+        Ev.put('#button-stop'     , 'click', () => { this.cancelPrintRequested = true; }, this);
+        Ev.put('#button-noise-play', 'click', this.playNoise, this);
+        Ev.put('#button-noise-stop', 'click', () => { this.cancelPrintRequested = true; }, this);
+        Ev.put('#button-retract-paper', 'click', () => this.movePaper('retract'), this);
+        Ev.put('#button-feed-paper'   , 'click', () => this.movePaper('feed'), this);
         Ev.put('#device-refresh'  , 'click', this.searchDevices, this);
+
+        const noiseSpeedInput = document.querySelector('[name="noise-speed"]');
+        if (noiseSpeedInput) {
+            noiseSpeedInput.addEventListener('input', (e) =>
+                this.canvasController.updateSliderOutput('noise-speed', e.currentTarget.value)
+            );
+        }
+        const noiseRepeatsInput = document.querySelector('[name="noise-repeats"]');
+        if (noiseRepeatsInput) {
+            noiseRepeatsInput.addEventListener('input', (e) =>
+                this.canvasController.updateSliderOutput('noise-repeats', `${e.currentTarget.value}×`)
+            );
+        }
+
+        this.initMp3Player();
         Ev.put('#button-exit'     , 'contextmenu', (event) => (event.preventDefault(), this.exit(true)), this);
         Ev.put('#set-accessibility'   , 'click', () => Dialog.alert('#accessibility'));
         Ev.put('a[target="frame"]', 'click', () => Dialog.alert('#frame'));
@@ -785,9 +1236,15 @@ class Main {
             Notice.wait(i18n('scanning-for-all-bluetooth-devices-nearby'));
         });
 
-        this.conf('#device-options', 'change', 'printer', 
-            (value) =>
-                callApi('/connect', { device: value }).then(() => this.connected = true)
+        this.conf('#device-options', 'change', 'printer',
+            (value) => {
+                if (!value) return;
+                this.connected = false;
+                this.connectPromise = callApi('/connect', { device: value })
+                    .then(() => { this.connected = true; })
+                    .catch(() => { this.connected = false; });
+                return this.connectPromise;
+            }
         );
         this.conf('[name="algo"]'  , 'change', 'mono_algorithm',
             (value) => this.settings['text_mode'] = (value === 'algo-direct')
@@ -820,7 +1277,6 @@ class Main {
 
         conf(
             'scan-time',
-            'rotate',
             'transparent-as-white',
             'wrap-words-by-spaces',
             'threshold',
@@ -891,6 +1347,9 @@ class Main {
             if (this.selectorMap[key] === undefined) continue;
             let value = this.settings[key];
             Ev.dispatch(this.selectorMap[key], 'change', { value: value });
+            if (key === 'threshold' || key === 'energy' || key === 'quality') {
+                this.canvasController.updateSliderOutput(key, value);
+            }
         }
         this.allowSet = true;
         await this.set(this.settings);
@@ -987,40 +1446,524 @@ class Main {
         Ev.dispatch('#device-options', 'change');
         return devices.length;
     }
-    async print() {
-        if (this.canvasController.imageUrl === null) return;
-        await this.set(this.settings);
-        if (!this.connected) {
-            const count = await this.searchDevices();
-            if (count === 0) {
-                Notice.warn('no-available-devices-found');
-                return;
-            } else if (count === 1)
-                void 0;
-            else {
-                Notice.note('multiple-devices-found-please-specify-one')
-                Hider.show('print');
+    initMp3Player() {
+        const viewMp3 = document.getElementById('noise-view-mp3');
+        const viewSimple = document.getElementById('noise-view-simple');
+        for (const r of document.querySelectorAll('input[name="noise-submode"]')) {
+            r.addEventListener('change', (e) => {
+                if (!e.currentTarget.checked) return;
+                const isMp3 = e.currentTarget.value === 'mp3';
+                if (viewMp3) viewMp3.classList.toggle('hidden', !isMp3);
+                if (viewSimple) viewSimple.classList.toggle('hidden', isMp3);
+                if (isMp3 && this.audioEngine) {
+                    this.audioEngine.drawVisualization(document.getElementById('mp3-waveform'));
+                }
+            });
+        }
+
+        if (!this.audioEngine) return;
+        const waveform = document.getElementById('mp3-waveform');
+        const fileInput = document.getElementById('mp3-file-input');
+        const btnChoose = document.getElementById('button-mp3-choose');
+        const btnFull = document.getElementById('button-mp3-full');
+        const btnCalibrate = document.getElementById('button-mp3-calibrate');
+        const btnPreview = document.getElementById('button-mp3-preview');
+        const btnPreviewStop = document.getElementById('button-mp3-preview-stop');
+        const btnPlay = document.getElementById('button-mp3-play');
+        const btnStop = document.getElementById('button-mp3-stop');
+        const startInput = document.getElementById('mp3-start');
+        const endInput = document.getElementById('mp3-end');
+        const transposeInput = document.querySelector('[name="mp3-transpose"]');
+        const gateInput = document.querySelector('[name="mp3-gate"]');
+        const tempoInput = document.querySelector('[name="mp3-tempo"]');
+
+        const redraw = () => this.audioEngine.drawVisualization(waveform);
+        const rebuild = () => {
+            if (!this.audioEngine.duration) return;
+            this.audioEngine.buildSequence();
+            this.updateMp3Meta();
+            redraw();
+        };
+
+        if (fileInput) {
+            fileInput.addEventListener('change', () => {
+                if (fileInput.files && fileInput.files[0]) {
+                    this.loadAudioFile(fileInput.files[0]);
+                    fileInput.value = '';
+                }
+            });
+        }
+
+        const syncRangeInputs = () => {
+            if (!this.audioEngine.duration) return;
+            let s = parseFloat(startInput.value);
+            let e = parseFloat(endInput.value);
+            if (Number.isNaN(s)) s = 0;
+            if (Number.isNaN(e)) e = this.audioEngine.duration;
+            s = Math.max(0, Math.min(this.audioEngine.duration - 0.1, s));
+            e = Math.max(s + 0.2, Math.min(this.audioEngine.duration, e));
+            this.audioEngine.settings.startSec = s;
+            this.audioEngine.settings.endSec = e;
+            startInput.value = s.toFixed(1);
+            endInput.value = e.toFixed(1);
+            rebuild();
+        };
+        if (startInput) startInput.addEventListener('change', syncRangeInputs);
+        if (endInput) endInput.addEventListener('change', syncRangeInputs);
+
+        if (btnFull) {
+            btnFull.addEventListener('click', () => {
+                if (!this.audioEngine.duration) return;
+                this.audioEngine.settings.startSec = 0;
+                this.audioEngine.settings.endSec = this.audioEngine.duration;
+                if (startInput) startInput.value = '0.0';
+                if (endInput) endInput.value = this.audioEngine.duration.toFixed(1);
+                rebuild();
+            });
+        }
+
+        // Drag on waveform canvas to select start..end region
+        if (waveform) {
+            let dragging = false;
+            let anchorSec = 0;
+            const posToSec = (clientX) => {
+                const rect = waveform.getBoundingClientRect();
+                const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
+                return ratio * this.audioEngine.duration;
+            };
+            waveform.addEventListener('pointerdown', (e) => {
+                if (!this.audioEngine.duration) return;
+                dragging = true;
+                anchorSec = posToSec(e.clientX);
+                waveform.setPointerCapture(e.pointerId);
+            });
+            waveform.addEventListener('pointermove', (e) => {
+                if (!dragging || !this.audioEngine.duration) return;
+                const cur = posToSec(e.clientX);
+                const s = Math.min(anchorSec, cur);
+                const en = Math.max(anchorSec, cur);
+                if (en - s >= 0.3) {
+                    this.audioEngine.settings.startSec = s;
+                    this.audioEngine.settings.endSec = en;
+                    if (startInput) startInput.value = s.toFixed(1);
+                    if (endInput) endInput.value = en.toFixed(1);
+                    redraw();
+                }
+            });
+            const endDrag = () => {
+                if (!dragging) return;
+                dragging = false;
+                rebuild();
+            };
+            waveform.addEventListener('pointerup', endDrag);
+            waveform.addEventListener('pointercancel', endDrag);
+            redraw();
+        }
+
+        for (const r of document.querySelectorAll('input[name="mp3-band"]')) {
+            r.addEventListener('change', (e) => {
+                if (!e.currentTarget.checked) return;
+                this.audioEngine.settings.band = e.currentTarget.value;
+                if (this.audioEngine.midSamples) {
+                    this.audioEngine.extractPitch();
+                    rebuild();
+                }
+            });
+        }
+
+        const centerFocusInput = document.querySelector('[name="mp3-center-focus"]');
+        if (centerFocusInput) {
+            centerFocusInput.addEventListener('change', (e) => {
+                this.audioEngine.settings.centerFocus = e.currentTarget.checked;
+                if (this.audioEngine.midSamples) {
+                    this.audioEngine.extractPitch();
+                    rebuild();
+                }
+            });
+        }
+
+        if (transposeInput) {
+            const onTranspose = (v) => {
+                const n = parseInt(v, 10) || 0;
+                this.audioEngine.settings.transpose = n;
+                this.canvasController.updateSliderOutput('mp3-transpose', `${n > 0 ? '+' : ''}${n} st`);
+                rebuild();
+            };
+            transposeInput.addEventListener('input', (e) => onTranspose(e.currentTarget.value));
+            transposeInput.addEventListener('dblclick', () => { transposeInput.value = 0; onTranspose(0); });
+        }
+
+        if (gateInput) {
+            const onGate = (v) => {
+                const n = parseInt(v, 10) || 18;
+                this.audioEngine.settings.sensitivity = n;
+                this.canvasController.updateSliderOutput('mp3-gate', `${n}%`);
+                rebuild();
+            };
+            gateInput.addEventListener('input', (e) => onGate(e.currentTarget.value));
+            gateInput.addEventListener('dblclick', () => { gateInput.value = 18; onGate(18); });
+        }
+
+        if (tempoInput) {
+            const onTempo = (v) => {
+                const n = parseFloat(v) || 1.0;
+                this.audioEngine.settings.tempo = n;
+                this.canvasController.updateSliderOutput('mp3-tempo', `${n.toFixed(2)}×`);
+                rebuild();
+            };
+            tempoInput.addEventListener('input', (e) => onTempo(e.currentTarget.value));
+            tempoInput.addEventListener('dblclick', () => { tempoInput.value = 1.0; onTempo(1.0); });
+        }
+
+        const noteLenInput = document.querySelector('[name="mp3-note-len"]');
+        if (noteLenInput) {
+            const onNoteLen = (v) => {
+                const n = parseInt(v, 10);
+                const val = Number.isNaN(n) ? 100 : n;
+                this.audioEngine.settings.minNoteMs = val;
+                this.canvasController.updateSliderOutput('mp3-note-len', `${val} ms`);
+                rebuild();
+            };
+            noteLenInput.addEventListener('input', (e) => onNoteLen(e.currentTarget.value));
+            noteLenInput.addEventListener('dblclick', () => { noteLenInput.value = 100; onNoteLen(100); });
+        }
+
+        if (btnPreview && btnPreviewStop) {
+            btnPreview.addEventListener('click', () => {
+                if (!this.audioEngine.notes.length) return;
+                btnPreview.classList.add('hidden');
+                btnPreviewStop.classList.remove('hidden');
+                this.audioEngine.startPreview(
+                    () => redraw(),
+                    () => {
+                        btnPreviewStop.classList.add('hidden');
+                        btnPreview.classList.remove('hidden');
+                        redraw();
+                    }
+                );
+            });
+            btnPreviewStop.addEventListener('click', () => {
+                this.audioEngine.stopPreview();
+            });
+        }
+
+        if (btnCalibrate) {
+            btnCalibrate.addEventListener('click', () => this.playCalibrationScale());
+        }
+        if (btnPlay) {
+            btnPlay.addEventListener('click', () => this.playMp3OnPrinter());
+        }
+        if (btnStop) {
+            btnStop.addEventListener('click', () => { this.cancelPrintRequested = true; });
+        }
+
+        // Redraw waveform when switching back to Noise tab
+        const noiseTab = document.querySelector('button[data-panel="panel-noise"]');
+        if (noiseTab) {
+            noiseTab.addEventListener('click', () => setTimeout(redraw, 0));
+        }
+    }
+    formatTime(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return `${m}:${String(r).padStart(2, '0')}`;
+    }
+    updateMp3Meta() {
+        const meta = document.getElementById('mp3-file-meta');
+        if (!meta || !this.audioEngine || !this.audioEngine.duration) return;
+        const activeNotes = this.audioEngine.notes.filter(n => n.speed > 0).length;
+        const clipLen = Math.max(0, this.audioEngine.settings.endSec - this.audioEngine.settings.startSec);
+        meta.textContent = `${this.audioEngine.fileName} · ${this.formatTime(clipLen)} / ${this.formatTime(this.audioEngine.duration)} · ${activeNotes} tónů`;
+    }
+    async loadAudioFile(file) {
+        if (!this.audioEngine) return;
+        Notice.wait('mp3-analyzing');
+        try {
+            const info = await this.audioEngine.loadFile(file);
+            const startInput = document.getElementById('mp3-start');
+            const endInput = document.getElementById('mp3-end');
+            if (startInput) {
+                startInput.max = info.duration.toFixed(1);
+                startInput.value = info.startSec.toFixed(1);
+            }
+            if (endInput) {
+                endInput.max = info.duration.toFixed(1);
+                endInput.value = info.endSec.toFixed(1);
+            }
+            const btnPreview = document.getElementById('button-mp3-preview');
+            const btnPlay = document.getElementById('button-mp3-play');
+            if (btnPreview) btnPreview.disabled = false;
+            if (btnPlay) btnPlay.disabled = false;
+            this.updateMp3Meta();
+            this.audioEngine.drawVisualization(document.getElementById('mp3-waveform'));
+            const activeNotes = this.audioEngine.notes.filter(n => n.speed > 0).length;
+            Notice.note('mp3-ready', [activeNotes]);
+        } catch (err) {
+            Notice.error(err?.message || 'Failed to decode audio');
+        }
+    }
+    async playCalibrationScale() {
+        if (this.isPrinting) return;
+        const oscillate = Boolean(document.querySelector('[name="mp3-oscillate"]')?.checked);
+        this.isPrinting = true;
+        try {
+            if (!this.connected) {
+                const count = await this.searchDevices();
+                if (count === 0) { Notice.warn('no-available-devices-found'); return; }
+                if (count === 1 && this.connectPromise) await this.connectPromise;
+                else if (count > 1) { Notice.note('multiple-devices-found-please-specify-one'); return; }
+            }
+            Notice.wait('mp3-calibrate');
+            const response = await fetch('/noise', {
+                method: 'POST',
+                body: JSON.stringify({ pattern: 'calibrate', speed: 8, steps: 48, oscillate })
+            });
+            if (!response.ok) {
+                const error_data = await response.json();
+                Notice.error(error_data.details || error_data.name);
                 return;
             }
+            Notice.note('finished');
+        } finally {
+            this.isPrinting = false;
         }
-        Notice.wait('printing');
-        await fetch('/print', {
-            method: 'POST',
-            body: this.canvasController.makePbm()
-        }).then(async (response) => {
-            if (response.ok) { Notice.note('finished'); return; }
-            let json = response.json();
-            response.json = () => json;
-            let error_data = await response.json();
-            if (/address.+not found|Not connected/.test(error_data.details) ||
-                    error_data.name === 'EOFError') {
-                if (await this.searchDevices()) this.print();
-                else Notice.error('please-check-if-the-printer-is-down');
-            } else if (error_data.name === 'no-available-devices-found')
-                Notice.warn('no-available-devices-found');
-            else
-                this.handleBluetoothProblem(response);
-        });
+    }
+    async playMp3OnPrinter() {
+        if (!this.audioEngine || !this.audioEngine.notes.length || this.isPrinting) return;
+        this.audioEngine.stopPreview();
+        const oscillate = Boolean(document.querySelector('[name="mp3-oscillate"]')?.checked);
+        const batches = this.audioEngine.buildBatches(0.9);
+        if (!batches.length) return;
+
+        const btnPlay = document.getElementById('button-mp3-play');
+        const btnStop = document.getElementById('button-mp3-stop');
+        const waveform = document.getElementById('mp3-waveform');
+        const totalEnd = this.audioEngine.settings.endSec;
+
+        this.isPrinting = true;
+        this.cancelPrintRequested = false;
+        if (btnPlay) btnPlay.classList.add('hidden');
+        if (btnStop) btnStop.classList.remove('hidden');
+
+        try {
+            if (!this.connected) {
+                const count = await this.searchDevices();
+                if (count === 0) {
+                    Notice.warn('no-available-devices-found');
+                    return;
+                } else if (count === 1) {
+                    if (this.connectPromise) await this.connectPromise;
+                } else {
+                    Notice.note('multiple-devices-found-please-specify-one');
+                    return;
+                }
+            }
+
+            for (let i = 0; i < batches.length; i++) {
+                if (this.cancelPrintRequested) {
+                    Notice.warn('print-cancelled');
+                    return;
+                }
+                const batch = batches[i];
+                this.audioEngine.playheadSec = batch.startSec;
+                this.audioEngine.drawVisualization(waveform);
+                Notice.wait('mp3-playing-printer', [this.formatTime(batch.startSec), this.formatTime(totalEnd)]);
+
+                const response = await fetch('/noise/sequence', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        notes: batch.events,
+                        oscillate,
+                        init: i === 0
+                    })
+                });
+                if (!response.ok) {
+                    const error_data = await response.json();
+                    Notice.error(error_data.details || error_data.name);
+                    return;
+                }
+            }
+            if (this.cancelPrintRequested) Notice.warn('print-cancelled');
+            else Notice.note('finished');
+        } finally {
+            this.isPrinting = false;
+            this.cancelPrintRequested = false;
+            this.audioEngine.playheadSec = null;
+            this.audioEngine.drawVisualization(waveform);
+            if (btnStop) btnStop.classList.add('hidden');
+            if (btnPlay) btnPlay.classList.remove('hidden');
+        }
+    }
+    async movePaper(direction = 'retract') {
+        if (this.isPrinting) return;
+        this.isPrinting = true;
+        try {
+            if (!this.connected) {
+                const count = await this.searchDevices();
+                if (count === 0) { Notice.warn('no-available-devices-found'); return; }
+                if (count === 1 && this.connectPromise) await this.connectPromise;
+                else if (count > 1) { Notice.note('multiple-devices-found-please-specify-one'); return; }
+            }
+            const response = await fetch('/paper', {
+                method: 'POST',
+                body: JSON.stringify({ direction, steps: 80, speed: 12 })
+            });
+            if (!response.ok) {
+                const error_data = await response.json();
+                Notice.error(error_data.details || error_data.name);
+                return;
+            }
+            Notice.note('finished');
+        } finally {
+            this.isPrinting = false;
+        }
+    }
+    async playNoise() {
+        if (this.isPrinting) return;
+        const pattern = document.querySelector('input[name="noise-pattern"]:checked')?.value || 'buzz';
+        const speed = parseInt(document.querySelector('[name="noise-speed"]')?.value || '8', 10) || 8;
+        const repeats = Math.max(1, Math.min(20, parseInt(document.querySelector('[name="noise-repeats"]')?.value || '3', 10) || 3));
+        const oscillate = Boolean(document.querySelector('[name="noise-oscillate"]')?.checked);
+
+        const btnPlay = document.getElementById('button-noise-play');
+        const btnStop = document.getElementById('button-noise-stop');
+
+        this.isPrinting = true;
+        this.cancelPrintRequested = false;
+        if (btnPlay) btnPlay.classList.add('hidden');
+        if (btnStop) btnStop.classList.remove('hidden');
+
+        try {
+            if (!this.connected) {
+                const count = await this.searchDevices();
+                if (count === 0) {
+                    Notice.warn('no-available-devices-found');
+                    return;
+                } else if (count === 1) {
+                    if (this.connectPromise) await this.connectPromise;
+                } else {
+                    Notice.note('multiple-devices-found-please-specify-one');
+                    return;
+                }
+            }
+
+            for (let i = 1; i <= repeats; i++) {
+                if (this.cancelPrintRequested) {
+                    Notice.warn('print-cancelled');
+                    return;
+                }
+                Notice.wait('noise-playing', [i, repeats]);
+                const response = await fetch('/noise', {
+                    method: 'POST',
+                    body: JSON.stringify({ pattern, speed, steps: 48, oscillate })
+                });
+                if (!response.ok) {
+                    const error_data = await response.json();
+                    Notice.error(error_data.details || error_data.name);
+                    return;
+                }
+            }
+            if (this.cancelPrintRequested) Notice.warn('print-cancelled');
+            else Notice.note('finished');
+        } finally {
+            this.isPrinting = false;
+            this.cancelPrintRequested = false;
+            if (btnStop) btnStop.classList.add('hidden');
+            if (btnPlay) btnPlay.classList.remove('hidden');
+        }
+    }
+    async print() {
+        if (this.canvasController.imageUrl === null || this.isPrinting) return;
+        const copiesInput = document.getElementById('print-copies');
+        const copies = Math.max(1, Math.min(99, parseInt(copiesInput?.value || '1', 10) || 1));
+        if (copiesInput) copiesInput.value = copies;
+
+        const btnPrint = document.getElementById('button-print');
+        const btnStop = document.getElementById('button-stop');
+
+        this.isPrinting = true;
+        this.cancelPrintRequested = false;
+        if (btnPrint) btnPrint.classList.add('hidden');
+        if (btnStop) btnStop.classList.remove('hidden');
+
+        try {
+            await this.set(this.settings);
+            if (!this.connected) {
+                const count = await this.searchDevices();
+                if (count === 0) {
+                    Notice.warn('no-available-devices-found');
+                    return;
+                } else if (count === 1) {
+                    if (this.connectPromise) await this.connectPromise;
+                } else {
+                    Notice.note('multiple-devices-found-please-specify-one');
+                    Hider.show('print');
+                    return;
+                }
+            }
+
+            const pbmBlob = this.canvasController.makePbm();
+            for (let copyIdx = 1; copyIdx <= copies; copyIdx++) {
+                if (this.cancelPrintRequested) {
+                    Notice.warn('print-cancelled');
+                    return;
+                }
+                if (copies > 1) Notice.wait('printing-copy', [copyIdx, copies]);
+                else Notice.wait('printing');
+
+                let response = await fetch('/print', {
+                    method: 'POST',
+                    body: pbmBlob
+                });
+
+                if (!response.ok) {
+                    let error_data = await response.json();
+                    if (/address.+not found|Not connected/.test(error_data.details || '') ||
+                            error_data.name === 'EOFError') {
+                        this.connected = false;
+                        if (await this.searchDevices()) {
+                            if (this.connectPromise) await this.connectPromise;
+                            response = await fetch('/print', {
+                                method: 'POST',
+                                body: pbmBlob
+                            });
+                            if (!response.ok) {
+                                error_data = await response.json();
+                                Notice.error(error_data.details || error_data.name);
+                                return;
+                            }
+                        } else {
+                            Notice.error('please-check-if-the-printer-is-down');
+                            return;
+                        }
+                    } else if (error_data.name === 'no-available-devices-found') {
+                        Notice.warn('no-available-devices-found');
+                        return;
+                    } else if ((error_data.name || '').startsWith('Printer fault:')) {
+                        Notice.error(error_data.details || error_data.name);
+                        return;
+                    } else {
+                        ErrorHandler.report(
+                            new Error('API Failure'),
+                            JSON.stringify(error_data, undefined, 4)
+                        );
+                        return;
+                    }
+                }
+
+                if (copyIdx < copies && !this.cancelPrintRequested) {
+                    await new Promise(r => setTimeout(r, 400));
+                }
+            }
+            if (this.cancelPrintRequested) Notice.warn('print-cancelled');
+            else Notice.note('finished');
+        } finally {
+            this.isPrinting = false;
+            this.cancelPrintRequested = false;
+            if (btnStop) btnStop.classList.add('hidden');
+            if (btnPrint) btnPrint.classList.remove('hidden');
+        }
     }
 }
 

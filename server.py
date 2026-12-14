@@ -12,6 +12,8 @@ import os
 import io
 import sys
 import json
+import time
+import traceback
 import warnings
 import webbrowser
 
@@ -19,7 +21,7 @@ import webbrowser
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 # import `printer` first, to diagnostic some common errors
-from printer import PrinterDriver, PrinterError, i18n, info
+from printer import PrinterDriver, PrinterError, i18n, info, debug
 
 from bleak.exc import BleakDBusError, BleakError    # pylint: disable=wrong-import-order
 
@@ -91,11 +93,12 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
 
     ipp: IPP = None
 
-    def log_request(self, _code=200, _size=0):
-        pass
+    def log_request(self, code='-', size='-'):
+        if self.command == 'POST' or (isinstance(code, int) and code >= 400):
+            debug(f'[HTTP] {self.command} {self.path} -> {code} (size={size})')
 
-    def log_error(self, *_args):
-        pass
+    def log_error(self, fmt, *args):
+        debug(f'[HTTP ERROR] {fmt % args}')
 
     def handle_one_request(self):
         try:
@@ -214,10 +217,13 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
         content_length = int(self.headers.get('Content-Length'))
         body = self.rfile.read(content_length)
         api = self.path[1:]
+        t0 = time.monotonic()
+        debug(f'[API] -> POST /{api} ({content_length} bytes)')
         if api == 'print':
             self.update_printer()
             self.printer.print(io.BytesIO(body))
             self.api_success()
+            debug(f'[API] <- POST /print OK ({time.monotonic() - t0:.2f}s)')
             return
         data = DictAsObject(json.loads(body))
         if api == 'devices':
@@ -229,6 +235,7 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
             self.api_success({
                 'devices': devices_list
             })
+            debug(f'[API] <- POST /devices OK ({len(devices_list)} found, {time.monotonic() - t0:.2f}s)')
             return
         if api == 'query':
             self.load_config()
@@ -245,6 +252,35 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
             name, address = data['device'].split(',')
             self.printer.connect(name, address)
             self.api_success()
+            debug(f'[API] <- POST /connect OK ({name}, {address}, {time.monotonic() - t0:.2f}s)')
+        if api == 'noise':
+            self.printer.play_noise(
+                pattern=data.get('pattern', 'buzz'),
+                speed=data.get('speed', 8),
+                steps=data.get('steps', 48),
+                oscillate=bool(data.get('oscillate', True)),
+            )
+            self.api_success()
+            debug(f'[API] <- POST /noise OK ({time.monotonic() - t0:.2f}s)')
+            return
+        if api == 'noise/sequence':
+            self.printer.play_sequence(
+                notes=data.get('notes') or [],
+                oscillate=bool(data.get('oscillate', True)),
+                init=bool(data.get('init', False)),
+            )
+            self.api_success()
+            debug(f'[API] <- POST /noise/sequence OK ({time.monotonic() - t0:.2f}s)')
+            return
+        if api == 'paper':
+            self.printer.move_paper(
+                direction=data.get('direction', 'retract'),
+                steps=data.get('steps', 80),
+                speed=data.get('speed', 12),
+            )
+            self.api_success()
+            debug(f'[API] <- POST /paper OK ({time.monotonic() - t0:.2f}s)')
+            return
         if api == 'exit':
             self.api_success()
             self.exit()
@@ -271,36 +307,47 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
             self.handle_api()
             return
         except BleakDBusError as e:
+            debug(f'[API ERROR] BleakDBusError on {self.path}: {e.dbus_error} {e.dbus_error_details}')
+            traceback.print_exc()
             # TODO: better error reporting
             self.api_fail({
                 'name': e.dbus_error,
                 'details': e.dbus_error_details
             })
         except BleakError as e:
+            debug(f'[API ERROR] BleakError on {self.path}: {e}')
+            traceback.print_exc()
             self.api_fail({
                 'name': 'BleakError',
                 'details': str(e)
             })
         except EOFError as e:
+            debug(f'[API ERROR] EOFError on {self.path}: {e}')
+            traceback.print_exc()
             # mostly, device disconnected but not by this program
             self.api_fail({
                 'name': 'EOFError',
-                'details': ''
+                'details': str(e)
             })
         except RuntimeError as e:
+            debug(f'[API ERROR] RuntimeError on {self.path}: {e}')
+            traceback.print_exc()
             self.api_fail({
                 'name': 'RuntimeError',
                 'details': str(e)
             })
         except PrinterError as e:
+            debug(f'[API ERROR] PrinterError on {self.path}: {e.message} ({e.message_localized})')
             self.api_fail({
                 'name': e.message,
                 'details': e.message_localized
             })
         except Exception as e:
+            debug(f'[API ERROR] {type(e).__name__} on {self.path}: {e!r}')
+            traceback.print_exc()
             self.api_fail({
-                'name': 'Exception',
-                'details': str(e)
+                'name': type(e).__name__,
+                'details': str(e) or repr(e)
             })
             raise
 

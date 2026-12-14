@@ -9,11 +9,13 @@ License GPL-3.0-or-later: https://www.gnu.org/licenses/gpl-3.0.html
 import os
 import io
 import sys
+import time
 import argparse
 import subprocess
 import asyncio
 import platform
 import zipfile
+from datetime import datetime
 
 class ExitCodes():
     'Exit codes'
@@ -28,6 +30,11 @@ class ExitCodes():
 def info(*args, **kwargs):
     'Just `print` to `stdout`'
     print(*args, **kwargs, file=sys.stdout, flush=True)
+
+def debug(*args, **kwargs):
+    'Timestamped debug print to `stdout`'
+    ts = datetime.now().strftime('%H:%M:%S.%f')[:-3]
+    print(f'[{ts}]', *args, **kwargs, file=sys.stdout, flush=True)
 
 def error(*args, exception=None, **kwargs):
     '`print` to `stderr`, or optionally raise an exception'
@@ -275,7 +282,7 @@ class PrinterDriver(Commander):
 
     scan_time: float = 4.0
 
-    connection_timeout : float = 5.0
+    connection_timeout : float = 15.0
 
     font_family: str = 'font'
 
@@ -290,10 +297,17 @@ class PrinterDriver(Commander):
     'Thermal strength of printer, range 0x0000 to 0xffff'
     speed: int = 32
 
-    mtu: int = 200
+    mtu: int = int(os.environ.get('CAT_PRINTER_MTU', '180'))
+    'Max bytes per BLE write chunk (<= 180 recommended for SC03h / JieLi printers)'
+
+    write_delay: float = float(os.environ.get('CAT_PRINTER_DELAY', '0.012'))
+    'Delay in seconds between BLE write-without-response chunks'
 
     tx_characteristic = '0000ae01-0000-1000-8000-00805f9b34fb'
     rx_characteristic = '0000ae02-0000-1000-8000-00805f9b34fb'
+    extra_rx_characteristics = (
+        '0000ae04-0000-1000-8000-00805f9b34fb',
+    )
 
     dry_run: bool = False
     'Test print process only, will not waste paper'
@@ -312,8 +326,28 @@ class PrinterDriver(Commander):
 
     _pending_data: io.BytesIO = None
 
+    _discovered_devices: dict = None
+
+    _last_device: tuple = None
+
+    _subscribed_chars: list = None
+
+    _effective_mtu: int = 180
+
+    _tx_bytes: int = 0
+    _tx_chunks: int = 0
+    _tx_start: float = 0.0
+    _tx_last_log: float = 0.0
+    _pause_count: int = 0
+    _pause_seconds: float = 0.0
+    _last_status_flags: int = 0
+    _last_status_text: str = ''
+    _noise_dir: bool = True
+
     def __init__(self):
         self._loop = asyncio.get_event_loop_policy().new_event_loop()
+        self._discovered_devices = {}
+        self._subscribed_chars = []
 
     def loop(self, *futures):
         ''' Run coroutines in order in current event loop until complete,
@@ -327,36 +361,149 @@ class PrinterDriver(Commander):
             results.append(self._loop.run_until_complete(future))
         return results[0] if len(results) == 1 else tuple(results)
 
+    def _handle_notify(self, char, data):
+        raw = bytes(data)
+        uuid = getattr(char, 'uuid', str(char))
+        short_uuid = uuid[4:8] if len(uuid) >= 8 else uuid
+        debug(f'[RX {short_uuid}] len={len(raw)} hex={raw.hex()}')
+
+        handled_flow = False
+        idx = 0
+        while idx + 8 <= len(raw):
+            pos = raw.find(b'\x51\x78', idx)
+            if pos == -1 or pos + 6 > len(raw):
+                break
+            cmd = raw[pos + 2]
+            direction = raw[pos + 3]
+            payload_len = raw[pos + 4] | (raw[pos + 5] << 8)
+            frame_end = pos + 6 + payload_len + 2
+            if frame_end > len(raw):
+                break
+            payload = raw[pos + 6:pos + 6 + payload_len]
+            if cmd == 0xae and direction == 0x01 and payload_len >= 1:
+                if payload[0] != 0x00:
+                    if not self._paused:
+                        self._pause_count += 1
+                    self._paused = True
+                    debug(f'[FLOW {short_uuid}] PAUSE (payload={payload.hex()}, pause_count={self._pause_count})')
+                else:
+                    self._paused = False
+                    debug(f'[FLOW {short_uuid}] RESUME (payload={payload.hex()})')
+                handled_flow = True
+            elif cmd == 0xa3 and direction == 0x01 and payload_len >= 1:
+                flags = payload[0]
+                status_bits = []
+                if flags & 0x01:
+                    status_bits.append('NO_PAPER')
+                if flags & 0x02:
+                    status_bits.append('COVER_OPEN')
+                if flags & 0x04:
+                    status_bits.append('OVERHEAT')
+                if flags & 0x08:
+                    status_bits.append('LOW_BATTERY')
+                status_str = ','.join(status_bits) if status_bits else 'OK'
+                self._last_status_flags = flags
+                self._last_status_text = status_str
+                debug(f'[STATUS {short_uuid}] {status_str} (flags=0x{flags:02x}, extra={payload[1:].hex()})')
+            elif cmd == 0xa8 and direction == 0x01:
+                debug(f'[INFO {short_uuid}] payload={payload.hex()} ascii={payload!r}')
+            idx = frame_end
+
+        if not handled_flow:
+            if self.data_flow_pause in raw:
+                if not self._paused:
+                    self._pause_count += 1
+                self._paused = True
+                debug(f'[FLOW {short_uuid}] PAUSE (exact match)')
+            elif self.data_flow_resume in raw:
+                self._paused = False
+                debug(f'[FLOW {short_uuid}] RESUME (exact match)')
+
+    def _stop_all_notify(self, client):
+        for ch_uuid in list(self._subscribed_chars):
+            try:
+                self.loop(client.stop_notify(ch_uuid))
+            except Exception:
+                pass
+        self._subscribed_chars = []
+
     def connect(self, name=None, address=None):
         ''' Connect to this device, and operate on it
         '''
         self._pending_data = io.BytesIO()
         if self.fake:
             return
-        if (self.device is not None and address is not None and
+        if (self.device is not None and self.device.is_connected and address is not None and
             (self.device.address.lower() == address.lower())):
+            debug(f'[BLE] Already connected to {name} ({address})')
             return
         try:
             if self.device is not None and self.device.is_connected:
-                self.loop(self.device.stop_notify(self.rx_characteristic))
+                debug(f'[BLE] Disconnecting previous client {self.device.address}')
+                self._stop_all_notify(self.device)
                 self.loop(self.device.disconnect())
         except:     # pylint: disable=bare-except
             pass
         finally:
             self.device = None
+            self._paused = False
+            self._subscribed_chars = []
         if name is None and address is None:
+            self._last_device = None
             return
         self.model = Models.get(name, Models['_ZZ00'])
-        self.device = BleakClient(address)
-        def notify(_char, data):
-            if data == self.data_flow_pause:
-                self._paused = True
-            elif data == self.data_flow_resume:
+        cached = self._discovered_devices.get(address.lower())
+        targets = [cached, address] if cached is not None else [address]
+        last_err = None
+        for idx, target in enumerate(targets):
+            def on_disconnect(_client):
                 self._paused = False
-        self.loop(
-            self.device.connect(timeout=self.connection_timeout),
-            self.device.start_notify(self.rx_characteristic, notify)
-        )
+                debug(f'[BLE] Disconnected callback fired for {address}')
+            debug(f'[BLE] Connecting to {name} ({address}) via {"cached BLEDevice" if idx == 0 and cached is not None else "MAC address"} (timeout={self.connection_timeout}s)...')
+            t0 = time.monotonic()
+            client = BleakClient(target, disconnected_callback=on_disconnect, timeout=self.connection_timeout)
+            try:
+                self.loop(client.connect(timeout=self.connection_timeout))
+                self._paused = False
+                self._subscribed_chars = []
+                self.loop(client.start_notify(self.rx_characteristic, self._handle_notify))
+                self._subscribed_chars.append(self.rx_characteristic)
+                for extra_uuid in self.extra_rx_characteristics:
+                    if client.services and client.services.get_characteristic(extra_uuid) is not None:
+                        try:
+                            self.loop(client.start_notify(extra_uuid, self._handle_notify))
+                            self._subscribed_chars.append(extra_uuid)
+                        except Exception as sub_err:
+                            debug(f'[BLE] Optional notify subscribe failed for {extra_uuid}: {sub_err}')
+                tx_char = client.services.get_characteristic(self.tx_characteristic) if client.services else None
+                max_write = getattr(tx_char, 'max_write_without_response_size', None) if tx_char else None
+                if isinstance(max_write, int) and max_write > 0:
+                    self._effective_mtu = min(self.mtu, max_write, 180)
+                else:
+                    self._effective_mtu = min(self.mtu, 180)
+                debug(
+                    f'[BLE] Connected to {name} ({address}) in {time.monotonic() - t0:.2f}s | '
+                    f'max_write={max_write} effective_mtu={self._effective_mtu} delay={self.write_delay}s '
+                    f'notify={[u[4:8] for u in self._subscribed_chars]}'
+                )
+                self.device = client
+                self._last_device = (name, address)
+                return
+            except Exception as err:
+                last_err = err
+                debug(f'[BLE] Connect attempt #{idx + 1} failed: {type(err).__name__}: {err!r}')
+                try:
+                    if client.is_connected:
+                        self._stop_all_notify(client)
+                        self.loop(client.disconnect())
+                except Exception:
+                    pass
+                self.device = None
+                self._subscribed_chars = []
+                if idx == 0 and cached is not None:
+                    self._discovered_devices.pop(address.lower(), None)
+                    continue
+                raise last_err
 
     def scan(self, identifier: str=None, *, use_result=False, everything=False):
         ''' Scan for supported devices, optionally filter with `identifier`,
@@ -370,6 +517,8 @@ class PrinterDriver(Commander):
             return []
         if everything:
             devices = self.loop(BleakScanner.discover(self.scan_time))
+            for dev in devices:
+                self._discovered_devices[dev.address.lower()] = dev
             return devices
         if identifier:
             if identifier.find(',') != -1:
@@ -381,14 +530,20 @@ class PrinterDriver(Commander):
                     error('invalid-address-0', address, exception=PrinterError)
                 if use_result:
                     self.connect(name, address)
-                return [BLEDevice(address, name)]
+                return [BLEDevice(address, name, None)]
             if (not isValidModel(identifier) and
                 identifier[2::3] != ':::::' and len(identifier.replace('-', '')) != 32):
                 error('model-0-is-not-supported-yet', identifier, exception=PrinterError)
         # scanner = BleakScanner()
-        devices = [x for x in self.loop(
+        debug(f'[BLE] Scanning for {self.scan_time}s (everything={everything}, identifier={identifier!r})...')
+        t0 = time.monotonic()
+        discovered = self.loop(
             BleakScanner.discover(self.scan_time)
-        ) if isValidModel(x.name)]
+        )
+        for dev in discovered:
+            self._discovered_devices[dev.address.lower()] = dev
+        devices = [x for x in discovered if isValidModel(x.name)]
+        debug(f'[BLE] Scan done in {time.monotonic() - t0:.2f}s: {len(discovered)} total, {len(devices)} matched ({[(d.name, d.address) for d in devices]})')
         if identifier:
             if isValidModel(identifier):
                 devices = [dev for dev in devices if dev.name.startswith(identifier)]
@@ -405,28 +560,83 @@ class PrinterDriver(Commander):
             If no devices were connected, scan & connect to one first.
         '''
         self._pending_data = io.BytesIO()
-        if self.device is None:
-            self.scan(identifier, use_result=True)
-        if self.device is None and not self.fake:
+        self._paused = False
+        self._tx_bytes = 0
+        self._tx_chunks = 0
+        self._tx_start = time.monotonic()
+        self._tx_last_log = self._tx_start
+        self._pause_count = 0
+        self._pause_seconds = 0.0
+        self._last_status_flags = 0
+        self._last_status_text = ''
+        if self.device is None or not self.device.is_connected:
+            if identifier is None and self._last_device is not None:
+                self.connect(*self._last_device)
+            else:
+                self.scan(identifier, use_result=True)
+        if (self.device is None or not self.device.is_connected) and not self.fake:
             error('no-available-devices-found', exception=PrinterError)
         if mode in ('pbm', 'default'):
             printer_data = PrinterData(self.model.paper_width, file)
+            debug(
+                f'[PRINT] Starting bitmap: {printer_data.width}x{printer_data.height}px '
+                f'(~{printer_data.height / 8.0:.1f}mm), energy=0x{self.energy or 0:04x}, '
+                f'speed={self.speed}, dry_run={self.dry_run}, mtu={self._effective_mtu}, delay={self.write_delay}s'
+            )
             self._print_bitmap(printer_data)
+            elapsed = time.monotonic() - self._tx_start
+            rate = (self._tx_bytes / 1024.0 / elapsed) if elapsed > 0 else 0.0
+            debug(
+                f'[PRINT] Done in {elapsed:.2f}s | sent={self._tx_bytes}B ({self._tx_chunks} chunks, {rate:.2f} KB/s) | '
+                f'pauses={self._pause_count} ({self._pause_seconds:.2f}s) | connected={self.device.is_connected if self.device else False}'
+            )
         elif mode == 'text':
             self._print_text(file)
         else:
             ... # TODO: other?
 
-    def flush(self):
+    async def _tx_chunk(self, chunk):
+        await self.device.write_gatt_char(self.tx_characteristic, chunk, response=False)
+        if self.write_delay > 0:
+            await asyncio.sleep(self.write_delay)
+
+    def flush(self, check_faults=True):
         'Send pending data instantly, but will block if paused'
         self._pending_data.seek(0)
-        while chunk := self._pending_data.read(self.mtu):
+        chunk_size = self._effective_mtu or min(self.mtu, 180)
+        while chunk := self._pending_data.read(chunk_size):
+            if self.device is None or not self.device.is_connected:
+                raise EOFError('Printer disconnected during flush')
+            if check_faults and self._last_status_flags:
+                raise PrinterError(f'Printer fault: {self._last_status_text}')
+            pause_wait_start = None
             while self._paused:
-                self.loop(asyncio.sleep(0.2))
-            self.loop(
-                self.device.write_gatt_char(self.tx_characteristic, chunk),
-                asyncio.sleep(0.02)
-            )
+                if self.device is None or not self.device.is_connected:
+                    raise EOFError('Printer disconnected while paused')
+                if pause_wait_start is None:
+                    pause_wait_start = time.monotonic()
+                    debug(f'[TX] Waiting for printer RESUME (sent={self._tx_bytes}B)...')
+                if time.monotonic() - pause_wait_start > 15.0:
+                    debug('[TX] WARNING: Flow-control PAUSE timeout (15s), forcing resume')
+                    self._paused = False
+                    break
+                self.loop(asyncio.sleep(0.05))
+            if pause_wait_start is not None:
+                waited = time.monotonic() - pause_wait_start
+                self._pause_seconds += waited
+                debug(f'[TX] Resumed after {waited:.2f}s pause')
+            self.loop(self._tx_chunk(chunk))
+            self._tx_bytes += len(chunk)
+            self._tx_chunks += 1
+            now = time.monotonic()
+            if now - self._tx_last_log >= 1.0:
+                elapsed = now - self._tx_start
+                rate = (self._tx_bytes / 1024.0 / elapsed) if elapsed > 0 else 0.0
+                debug(
+                    f'[TX] Progress: {self._tx_bytes}B ({self._tx_chunks} chunks, {rate:.2f} KB/s, '
+                    f'pauses={self._pause_count}, connected={self.device.is_connected})'
+                )
+                self._tx_last_log = now
         self._pending_data.seek(0)
         self._pending_data.truncate()
 
@@ -442,11 +652,174 @@ class PrinterDriver(Commander):
         if self.fake:
             return
         self._pending_data.write(data)
-        if self._pending_data.tell() > self.mtu * 16 and not self._paused:
+        chunk_size = self._effective_mtu or min(self.mtu, 180)
+        if self._pending_data.tell() >= chunk_size * 12:
             self.flush()
 
-    def _prepare(self):
+    def play_noise(self, *, pattern='buzz', speed=8, steps=48, oscillate=True):
+        ''' Drive the stepper motor without heating to produce sound patterns.
+            Uses alternating feed/retract when oscillate=True so no paper is wasted.
+        '''
+        self._pending_data = io.BytesIO()
+        self._paused = False
+        self._tx_bytes = 0
+        self._tx_chunks = 0
+        self._tx_start = time.monotonic()
+        self._tx_last_log = self._tx_start
+        self._pause_count = 0
+        self._pause_seconds = 0.0
+        self._last_status_flags = 0
+        self._last_status_text = ''
+        if self.device is None or not self.device.is_connected:
+            if self._last_device is not None:
+                self.connect(*self._last_device)
+            else:
+                self.scan(None, use_result=True)
+        if (self.device is None or not self.device.is_connected) and not self.fake:
+            error('no-available-devices-found', exception=PrinterError)
+
+        speed = max(4, min(60, int(speed)))
+        steps = max(8, min(256, int(steps)))
+        debug(f'[NOISE] pattern={pattern} speed={speed} steps={steps} oscillate={oscillate}')
+
+        def move(spd, st, forward):
+            self.set_speed(max(4, min(60, int(spd))))
+            if forward or not oscillate:
+                self.feed_paper(max(4, min(256, int(st))))
+            else:
+                self.retract_paper(max(4, min(256, int(st))))
+
         self.get_device_state()
+        self.set_energy(0)
+        self.apply_energy()
+
+        if pattern == 'calibrate':
+            # Descending speed = ascending pitch across the motor's audible range
+            scale = [40, 30, 22, 16, 12, 9, 7, 5]
+            for idx, spd in enumerate(scale):
+                move(spd, max(24, min(96, round(1200 / spd))), idx % 2 == 0)
+        elif pattern == 'siren':
+            sweep = [6, 8, 11, 15, 20, 26, 20, 15, 11, 8]
+            for idx, spd in enumerate(sweep):
+                move(spd, max(16, steps // 2), idx % 2 == 0)
+        elif pattern == 'rattle':
+            short_steps = max(8, min(24, steps // 2))
+            for idx in range(10):
+                move(speed, short_steps, idx % 2 == 0)
+        elif pattern == 'melody':
+            notes = [
+                (24, 24), (18, 24), (14, 24), (10, 32),
+                (14, 24), (10, 24), (7, 40), (12, 28),
+            ]
+            for idx, (spd, st) in enumerate(notes):
+                move(spd, st, idx % 2 == 0)
+        else:  # 'buzz'
+            for idx in range(4):
+                move(speed, steps, idx % 2 == 0)
+
+        self.get_device_state()
+        self.flush(check_faults=False)
+        if not self.fake and self.device is not None and self.device.is_connected:
+            self.loop(asyncio.sleep(0.15))
+
+    def play_sequence(self, notes, *, oscillate=True, init=False):
+        ''' Play a timed sequence of stepper-motor tone/pause events without heating.
+            Each item in `notes`:
+              - { "speed": int (4..60), "steps": int (4..255) }
+              - or { "pause_ms": int }
+        '''
+        self._pending_data = io.BytesIO()
+        self._paused = False
+        self._tx_bytes = 0
+        self._tx_chunks = 0
+        self._tx_start = time.monotonic()
+        self._tx_last_log = self._tx_start
+        self._pause_count = 0
+        self._pause_seconds = 0.0
+        self._last_status_flags = 0
+        self._last_status_text = ''
+        if self.device is None or not self.device.is_connected:
+            if self._last_device is not None:
+                self.connect(*self._last_device)
+            else:
+                self.scan(None, use_result=True)
+        if (self.device is None or not self.device.is_connected) and not self.fake:
+            error('no-available-devices-found', exception=PrinterError)
+
+        if init:
+            self._noise_dir = True
+            self.get_device_state()
+            self.set_energy(0)
+            self.apply_energy()
+
+        debug(f'[MUSIC] Playing chunk of {len(notes)} events (oscillate={oscillate})')
+        last_speed = None
+        for item in notes:
+            pause_ms = int(item.get('pause_ms', 0) or 0)
+            if pause_ms > 0:
+                if self._pending_data.tell() > 0:
+                    self.flush(check_faults=False)
+                if not self.fake:
+                    self.loop(asyncio.sleep(min(pause_ms, 5000) / 1000.0))
+                continue
+            spd = max(4, min(60, int(item.get('speed', 12))))
+            total_steps = max(4, min(2000, int(item.get('steps', 24))))
+            if spd != last_speed:
+                self.set_speed(spd)
+                last_speed = spd
+            while total_steps > 0:
+                chunk_steps = min(total_steps, 128 if oscillate else 200)
+                if self._noise_dir or not oscillate:
+                    self.feed_paper(chunk_steps)
+                else:
+                    self.retract_paper(chunk_steps)
+                if oscillate:
+                    self._noise_dir = not self._noise_dir
+                total_steps -= chunk_steps
+
+        if self._pending_data.tell() > 0:
+            self.flush(check_faults=False)
+
+    def move_paper(self, *, direction='retract', steps=80, speed=12):
+        ''' Move paper back inside ('retract') or out ('feed') without heating. '''
+        self._pending_data = io.BytesIO()
+        self._paused = False
+        self._tx_bytes = 0
+        self._tx_chunks = 0
+        self._tx_start = time.monotonic()
+        self._tx_last_log = self._tx_start
+        self._pause_count = 0
+        self._pause_seconds = 0.0
+        self._last_status_flags = 0
+        self._last_status_text = ''
+        if self.device is None or not self.device.is_connected:
+            if self._last_device is not None:
+                self.connect(*self._last_device)
+            else:
+                self.scan(None, use_result=True)
+        if (self.device is None or not self.device.is_connected) and not self.fake:
+            error('no-available-devices-found', exception=PrinterError)
+
+        steps = max(8, min(512, int(steps)))
+        speed = max(4, min(40, int(speed)))
+        debug(f'[PAPER] direction={direction} steps={steps} speed={speed}')
+        self.set_energy(0)
+        self.apply_energy()
+        self.set_speed(speed)
+        if direction == 'feed':
+            self.feed_paper(steps)
+        else:
+            self.retract_paper(steps)
+        self.flush(check_faults=False)
+
+    def _prepare(self):
+        debug('[PRINT] _prepare()')
+        self.get_device_state()
+        self.flush()
+        if not self.fake and self.device is not None and self.device.is_connected:
+            self.loop(asyncio.sleep(0.15))
+            if self._last_status_flags:
+                raise PrinterError(f'Printer fault: {self._last_status_text}')
         if self.model.is_new_kind:
             self.start_printing_new()
         else:
@@ -462,6 +835,7 @@ class PrinterDriver(Commander):
         self.start_lattice()
 
     def _finish(self):
+        debug('[PRINT] _finish()')
         self.end_lattice()
         self.set_speed(8)
         if self.model.problem_feeding:
@@ -471,13 +845,31 @@ class PrinterDriver(Commander):
             self.feed_paper(128)
         self.get_device_state()
         self.flush()
+        if not self.fake and self.device is not None and self.device.is_connected:
+            self.loop(asyncio.sleep(0.25))
 
     def _print_bitmap(self, data: PrinterData):
         paper_width = self.model.paper_width
+        row_bytes = paper_width // 8
         flip(data.data, data.width, data.height, self.flip_h, self.flip_v, overwrite=True)
+        rows = list(data.read(row_bytes))
+        total_rows = len(rows)
+        last_ink_row = total_rows
+        while last_ink_row > 0 and not any(rows[last_ink_row - 1]):
+            last_ink_row -= 1
+        trimmed = total_rows - last_ink_row
+        if trimmed > 0:
+            debug(
+                f'[PRINT] Trimmed {trimmed} trailing white rows (~{trimmed / 8.0:.1f}mm), '
+                f'printing {last_ink_row}/{total_rows} rows'
+            )
+        if last_ink_row == 0 and not self.dry_run:
+            debug('[PRINT] Image is completely white, skipping print')
+            return
         self._prepare()
         # TODO: consider compression on new devices
-        for chunk in data.read(paper_width // 8):
+        send_rows = rows if self.dry_run else rows[:last_ink_row]
+        for chunk in send_rows:
             if self.dry_run:
                 chunk = b'\x00' * len(chunk)
             self.draw_bitmap(chunk)
@@ -572,10 +964,8 @@ class PrinterDriver(Commander):
         if self.device is not None:
             info(i18n('disconnecting-from-printer'))
             try:
-                self.loop(
-                    self.device.stop_notify(self.rx_characteristic),
-                    self.device.disconnect()
-                )
+                self._stop_all_notify(self.device)
+                self.loop(self.device.disconnect())
             except (BleakError, EOFError):
                 self.device = None
         if self._traffic_dump is not None:
