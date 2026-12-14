@@ -3,7 +3,7 @@ name: Deploy Cat-Printer PWA to GitHub Pages
 on:
   push:
     branches:
-      - pwa
+      - main
   workflow_dispatch:
 
 permissions:
@@ -24,8 +24,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: pwa
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
