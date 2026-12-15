@@ -1613,6 +1613,8 @@ class Main {
                 return 1;
             } catch (err) {
                 this.testUnknownDevice = false;
+                console.error('[WebBLE] connect error:', err);
+                if (this.webBle) this.webBle.log(`ERROR connect: ${err?.name || ''} ${err?.message || err}`);
                 if (err && err.name === 'NotFoundError') {
                     Notice.note('no-available-devices-found');
                     return 0;
@@ -1951,6 +1953,8 @@ class Main {
             }
             Notice.note('finished');
         } catch (err) {
+            console.error('[WebBLE] error:', err);
+            if (this.webBle) this.webBle.log(`ERROR: ${err?.name || ''} ${err?.message || err}`);
             Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
@@ -2007,6 +2011,8 @@ class Main {
             if (this.cancelPrintRequested) Notice.warn('print-cancelled');
             else Notice.note('finished');
         } catch (err) {
+            console.error('[WebBLE] error:', err);
+            if (this.webBle) this.webBle.log(`ERROR: ${err?.name || ''} ${err?.message || err}`);
             Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
@@ -2037,6 +2043,8 @@ class Main {
             }
             Notice.note('finished');
         } catch (err) {
+            console.error('[WebBLE] error:', err);
+            if (this.webBle) this.webBle.log(`ERROR: ${err?.name || ''} ${err?.message || err}`);
             Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
@@ -2083,6 +2091,8 @@ class Main {
             if (this.cancelPrintRequested) Notice.warn('print-cancelled');
             else Notice.note('finished');
         } catch (err) {
+            console.error('[WebBLE] error:', err);
+            if (this.webBle) this.webBle.log(`ERROR: ${err?.name || ''} ${err?.message || err}`);
             Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;
@@ -2185,6 +2195,8 @@ class Main {
             if (this.cancelPrintRequested) Notice.warn('print-cancelled');
             else Notice.note('finished');
         } catch (err) {
+            console.error('[WebBLE] error:', err);
+            if (this.webBle) this.webBle.log(`ERROR: ${err?.name || ''} ${err?.message || err}`);
             Notice.error(err?.message || String(err));
         } finally {
             this.isPrinting = false;

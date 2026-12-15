@@ -125,7 +125,7 @@ class WebBlePrinter {
         // when ATT MTU stays 23); desktop / explicitly negotiated MTU can use up to 180B.
         this.safeMode = WebBlePrinter.isAndroidBrowser();
         this.mtu = this.safeMode ? 20 : 180;
-        this.writeDelayMs = this.safeMode ? 12 : 12;
+        this.writeDelayMs = this.safeMode ? 25 : 12;
         this._paused = false;
         this._lastStatusFlags = 0;
         this._lastStatusText = '';
@@ -157,7 +157,7 @@ class WebBlePrinter {
     _applyMtuDefaults() {
         if (this.safeMode) {
             this.mtu = 20;
-            this.writeDelayMs = 12;
+            this.writeDelayMs = 25;
             return;
         }
         const nativeMax = (
@@ -186,8 +186,8 @@ class WebBlePrinter {
         const ts = now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
         const line = `[${ts}] ${msg}`;
         this.logs.push(line);
-        if (this.logs.length > 80) this.logs.shift();
-        try { console.debug('[WebBLE]', line); } catch (_) {}
+        if (this.logs.length > 100) this.logs.shift();
+        try { console.log('[WebBLE]', line); } catch (_) {}
         if (this._onLogCallback) this._onLogCallback(line, this.logs);
     }
 
@@ -673,10 +673,21 @@ class WebBlePrinter {
         steps = Math.max(8, Math.min(512, steps | 0));
         speed = Math.max(4, Math.min(40, speed | 0));
         this.log(`movePaper ${direction} steps=${steps} speed=${speed}`);
-        this._queue(this._cmdSetEnergy(0));
-        this._queue(this._cmdApplyEnergy());
-        this._queue(this._cmdSetSpeed(speed));
-        this._queue(direction === 'feed' ? this._cmdFeedPaper(steps) : this._cmdRetractPaper(steps));
-        await this.flush(false);
+        // Send each short control frame cleanly so 20B safeMode never splits a 9-10B command across packets
+        const cmds = [
+            this._cmdSetEnergy(0),
+            this._cmdApplyEnergy(),
+            this._cmdSetSpeed(speed),
+            direction === 'feed' ? this._cmdFeedPaper(steps) : this._cmdRetractPaper(steps)
+        ];
+        if (this.safeMode) {
+            for (const c of cmds) {
+                this._queue(c);
+                await this.flush(false);
+            }
+        } else {
+            for (const c of cmds) this._queue(c);
+            await this.flush(false);
+        }
     }
 }
