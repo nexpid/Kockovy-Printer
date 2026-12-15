@@ -347,6 +347,10 @@
                                     <input type="checkbox" name="use-web-bluetooth" />
                                     <span data-i18n="web-bluetooth-mode">Use Web Bluetooth (direct from browser)</span>
                                 </label>
+                                <label class="check-pill" id="row-ble-safe-mode">
+                                    <input type="checkbox" name="ble-safe-mode" />
+                                    <span data-i18n="ble-safe-mode">Safe 20 B BLE packets (for Pixel / Android)</span>
+                                </label>
                             </div>
                         </div>
 
@@ -355,6 +359,8 @@
                                 <span data-i18n="accessibility">Accessibility</span>
                             </button>
                             <button id="test-unknown-device" class="btn-secondary" data-i18n="test-unknown-device" data-key>Test Unknown Device</button>
+                            <button type="button" id="button-ble-disconnect" class="btn-secondary hidden" data-i18n="disconnect-bluetooth">Disconnect BT</button>
+                            <button type="button" id="button-ble-log" class="btn-secondary hidden" data-panel="panel-error" data-i18n="ble-log">BLE Log</button>
                             <button class="btn-secondary hidden" data-panel="panel-error" data-i18n="error-message" data-key>Error Message</button>
                             <button id="button-exit" class="btn-danger" data-i18n="exit" data-key>Exit</button>
                         </div>

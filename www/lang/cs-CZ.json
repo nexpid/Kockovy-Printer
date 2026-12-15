@@ -227,5 +227,8 @@
     "web-bluetooth-mode": "Použít Web Bluetooth (přímo z prohlížeče)",
     "web-bluetooth-unsupported": "Tento prohlížeč nepodporuje Web Bluetooth (použij Chrome / Brave / Edge přes HTTPS).",
     "connected-device": "Připojeno: {0}",
-    "disconnected-device": "Tiskárna odpojena"
+    "disconnected-device": "Tiskárna odpojena",
+    "ble-safe-mode": "Bezpečné BLE pakety 20 B (pro Pixel / Android)",
+    "disconnect-bluetooth": "Odpojit BT",
+    "ble-log": "BLE log"
 }

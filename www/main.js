@@ -275,17 +275,19 @@ const Panel = (function() {
     let buttons = document.querySelectorAll('*[data-panel]');
     let map = {};
     for (let panel of panels) {
-        let button = document.querySelector(`*[data-panel="${panel.id}"]`);
-        if (!button) continue;
-        button.addEventListener('click', event => {
-            event.stopPropagation();
-            panels.forEach(p => p.classList.remove('active'));
-            buttons.forEach(b => b.classList.remove('active'));
-            panel.classList.add('active');
-            button.classList.add('active');
+        let panelButtons = document.querySelectorAll(`*[data-panel="${panel.id}"]`);
+        if (!panelButtons.length) continue;
+        panelButtons.forEach(button => {
+            button.addEventListener('click', event => {
+                event.stopPropagation();
+                panels.forEach(p => p.classList.remove('active'));
+                buttons.forEach(b => b.classList.remove('active'));
+                panel.classList.add('active');
+                button.classList.add('active');
+            });
         });
-        map[panel.id] = button;
-        if (panel.hasAttribute('data-default')) button.click();
+        map[panel.id] = panelButtons[0];
+        if (panel.hasAttribute('data-default')) panelButtons[0].click();
     }
     return id => map[id]?.click();
 })();
@@ -1205,6 +1207,16 @@ class Main {
                 this.connected = false;
                 if (this.useWebBluetooth) Notice.warn('disconnected-device');
             });
+            this.webBle.onLog((_line, allLines) => {
+                const rec = document.getElementById('error-record');
+                if (rec) rec.textContent = allLines.join('\n');
+            });
+            // Release GATT connection cleanly on refresh/close (prevents Pixel Android 15/16 zombie links)
+            const cleanupBle = () => {
+                if (this.webBle) this.webBle.disconnectSync();
+            };
+            window.addEventListener('pagehide', cleanupBle);
+            window.addEventListener('beforeunload', cleanupBle);
         }
         this.initPwa();
         // window.addEventListener('unload', () => this.exit());
@@ -1279,6 +1291,24 @@ class Main {
                 this.connected = this.useWebBluetooth ? Boolean(this.webBle && this.webBle.isConnected) : false;
                 this.updateTransportUi();
                 this.set({ use_web_bluetooth: this.useWebBluetooth });
+            });
+        }
+        const safeModeToggle = document.querySelector('[name="ble-safe-mode"]');
+        if (safeModeToggle) {
+            safeModeToggle.addEventListener('change', (e) => {
+                const enabled = e.currentTarget.checked;
+                this.settings['ble_safe_mode'] = enabled;
+                if (this.webBle) this.webBle.setSafeMode(enabled);
+                this.set({ ble_safe_mode: enabled });
+            });
+        }
+        const btnBleDisconnect = document.getElementById('button-ble-disconnect');
+        if (btnBleDisconnect) {
+            btnBleDisconnect.addEventListener('click', async () => {
+                if (!this.webBle) return;
+                await this.webBle.disconnect();
+                this.connected = false;
+                Notice.note('disconnected-device');
             });
         }
         this.conf('[name="algo"]'  , 'change', 'mono_algorithm',
@@ -1401,12 +1431,26 @@ class Main {
         const btnExit = document.getElementById('button-exit');
         const rowScanTime = document.getElementById('row-scan-time');
         const wbToggle = document.querySelector('[name="use-web-bluetooth"]');
+        const rowSafeMode = document.getElementById('row-ble-safe-mode');
+        const safeModeToggle = document.querySelector('[name="ble-safe-mode"]');
+        const btnDisconnect = document.getElementById('button-ble-disconnect');
+        const btnBleLog = document.getElementById('button-ble-log');
         const btnRefresh = document.getElementById('device-refresh');
         if (btnExit) btnExit.classList.toggle('hidden', !this.hasServer);
         if (rowScanTime) rowScanTime.classList.toggle('hidden', this.useWebBluetooth);
+        if (rowSafeMode) rowSafeMode.classList.toggle('hidden', !this.useWebBluetooth);
+        if (btnDisconnect) btnDisconnect.classList.toggle('hidden', !this.useWebBluetooth);
+        if (btnBleLog) btnBleLog.classList.toggle('hidden', !this.useWebBluetooth);
         if (wbToggle) {
             wbToggle.checked = this.useWebBluetooth;
             wbToggle.disabled = !this.hasServer;
+        }
+        if (safeModeToggle && this.webBle) {
+            const safeVal = this.settings['ble_safe_mode'] !== undefined
+                ? Boolean(this.settings['ble_safe_mode'])
+                : WebBlePrinter.isAndroidBrowser();
+            safeModeToggle.checked = safeVal;
+            this.webBle.setSafeMode(safeVal);
         }
         if (btnRefresh) {
             btnRefresh.setAttribute('data-i18n', this.useWebBluetooth ? 'connect-bluetooth' : 'scan');
