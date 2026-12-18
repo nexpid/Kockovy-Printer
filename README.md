@@ -1,198 +1,102 @@
-English | [Deutsch](./readme.i18n/README.de-DE.md) | [中文（简体字）](./readme.i18n/README.zh-CN.md) | [中文（正體字）](./readme.i18n/README.zh-TW.md) | [中文（香港字）](./readme.i18n/README.zh-HK.md)
-
-> **NOTICE: I will no longer actively maintain Cat-Printer. Some info here should be treated historical.**
-
 # Cat-Printer
 
-🐱🖨 A project that provides support to some Bluetooth “Cat Printer” models, on *many* platforms!
+Open-source web app, standalone PWA, native Android APK, and Python/Bleak server for Bluetooth LE thermal “Cat Printers” (`0x51 0x78` protocol).
 
-[![cat-printer-poster](https://repository-images.githubusercontent.com/403563361/93e32942-856c-4552-a8b0-b03c0976a3a7)](https://repository-images.githubusercontent.com/403563361/93e32942-856c-4552-a8b0-b03c0976a3a7)
+**Live PWA:** [https://tiskarna.vojtykanus.hair](https://tiskarna.vojtykanus.hair)
 
-## Models
+## Supported Models
 
-Known to support: `GB01, GB02, GB03, GT01, YT01, MX05, MX06, MX08, MX10, MXTP`
+`SC03h`, `GB01`, `GB02`, `GB03`, `GT01`, `MX05`, `MX06`, `MX08`, `MX09`, `MX10`, `MX11`, `PD01`, `YT01`, `MXTP`
 
-You can test other models with the Web UI, in `Settings -> Test Unknown Device`  
-It may work!
+Other compatible BLE thermal printers can be tested via **Settings → Test Unknown Device**.
 
 ## Features
 
-*This project is still in development. More features may be added in the future!*
+- **Printing & Image Editing**
+  - Dithering modes: Picture (Floyd-Steinberg), Pattern (Halftone), Text (Threshold)
+  - Brightness, contrast, invert, rotation, alignment, and non-cropping width/height stretch (up to 800%)
+  - Multiple copies, automatic trimming of trailing blank white rows, and paper feed / retract controls
+  - Thermal strength (`energy`) and motor speed (`4–48`) with quick presets (`Turbo (4)`, `Loud (8)`, `Fast (14)`, `Normal (20)`, `Dark (36)`)
+  - Image vs. Text drawing mode (`0xbe`)
+- **Noise & Audio Tab**
+  - Stepper-motor noise patterns (Buzz, Siren, Rattle, Melody) with `energy = 0` and optional paper oscillation so paper stays in place
+  - Browser-side MP3/WAV/OGG melody extraction (FFT harmonic salience + Viterbi tracking), waveform range selection, PC 8-bit preview, and calibration scale
+- **Three Ways to Connect**
+  - **Standalone PWA (Web Bluetooth):** runs directly in Chrome / Brave / Edge over HTTPS with offline caching (`www/sw.js`)
+  - **Native Android APK (`android/`):** offline WebView + native Kotlin `BluetoothGatt` driver (recommended for Android / Pixel devices, works without Chrome Web Bluetooth)
+  - **Local Python Backend (`server.py` / `printer.py`):** connects via `bleak` on Linux, macOS, and Windows
+- **Languages:** English (`en-US`) and Czech (`cs-CZ`), light/dark theme, live in-app BLE log and diagnostics
 
-- Simple!
-  - Operate via Web UI just in browser,
-  - or get the Android release!
-  - Even no problem with command line hackers!
+## Usage
 
-- Friendly!
-  - Language support! You can participate in translation!
-  - Good user interface, adaptive to PC/mobile and light/dark theme!
-  - Accessibility features, everyone is considered!
+### 1. Web App / PWA (No Install Required)
 
-- Feature-rich!
-  - Web UI, for most people!
-    - Take full control of printer config
-    - Print picture, or just test if it works
-  - Command line, for geeks & hackers!
-    - Control printer with a few parameters
-    - Simplified image/text printing
-    - Make use of every part of the program
-  - Some other goodies!
-    - Server program is also CUPS/IPP capable
+Open [https://tiskarna.vojtykanus.hair](https://tiskarna.vojtykanus.hair) in **Chrome**, **Brave**, or **Edge**, click **Connect BT**, and pick your printer. You can install it to your home screen / desktop as an offline PWA.
 
-- Cross platform!
-  - Newer Windows 10 and above
-  - GNU/Linux
-  - MacOS
-  - and also Android!
+### 2. Native Android APK
 
-- Free, as in [freedom](https://www.gnu.org/philosophy/free-sw.html)!
-  - Unlike those proprietary “apps” around,  
-    this project is for everyone that concerns *open-mind and freedom*!
-
-- and Fun!
-  - Do whatever you like!
-
-***Didn’t find your feature? Or can’t set it up? Try the simple Web-app, [kitty-printer](https://print.unseen-site.fun/).***
-
-## Get Started
-
-### Android
-
-Get the newest apk release and install, then well done!
-
-It may ask for background location permission, you can deny it safely.  
-(Foreground) Location permission is required for scanning Bluetooth devices in newer Android system.
-
-It is recommended to set scan time to 1 second.
-
-The 3rd-party F-Droid repository [IzzyOnDroid](https://android.izzysoft.de/repo) is known to include Cat-Printer.
-
-### Windows
-
-1. Download [source code](https://github.com/NaitLee/Cat-Printer/archive/refs/heads/main.zip) of this repository and install newest version of [Python](https://www.python.org/).
-2. Extract the source code archive, run `install.bat`, wait for it to complete
-3. After that, you will get `server.bat` for opening the Web interface. Run it and enjoy
-
-<!-- Build system broken -->
-<!-- Get the newest release archive with “windows” in the file name,  
-extract to somewhere and run `start.bat` -->
-
-Windows typically needs longer scan time. Defaults to 4 seconds, try to find your case.
-
-For those who know Python development — see `requirements.txt` to find your way, it’s very simple.
-
-### GNU/Linux
-
-Get source code and run `./install.sh` to set the environment up.
-
-After that, you can always use Cat-Printer inside the given virtual environment:
-
-```
-(venv) $ python3 server.py
-```
-
-It is recommended to set the scan time to 2 seconds.
-
-On Arch Linux based distros you may install `bluez` first, as it may not be installed by default
-```bash
-sudo pacman -S bluez bluez-utils
-```
-  
-<details>
-<summary>Further steps</summary>
-
-You may want to use the command line interface for hackiness:
-
-```
-$ python printer.py --help
-```
-
-You may or may not need to install ImageMagick and Ghostscript, depending on your distro.
+Download the latest `Cat-Printer-debug-apk` artifact from GitHub Actions (`Build Cat-Printer Android APK`), or build it locally:
 
 ```bash
-sudo apt install imagemagick ghostscript
-```
-or use your distro's package manager.  
-
-Extra configuration is required for ImageMagick to work. Because IM is made for external webserver, a strict security policy is applied. You need to add the following line to `/etc/ImageMagick-6/policy.xml` before `</policymap>`:
-```xml
- <policy domain="coder" rights="read | write" pattern="PDM" />
+cd android
+ANDROID_HOME=/opt/android-sdk ./gradlew assembleDebug
 ```
 
-Because this script is only accesible by localhost, or at most your local network, this is safe.
-</details>
+Output APK: `android/app/build/outputs/apk/debug/app-debug.apk`
 
-*Packaging is also on the way!*
+To build and install directly to a connected device over USB:
 
-### MacOS
-
-For MacOS please install [Python 3](https://www.python.org/),  
-then install `pyobjc` and `bleak` via `pip` in terminal:  
 ```bash
-pip3 install pyobjc bleak
+cd android
+ANDROID_HOME=/opt/android-sdk ./gradlew installDebug
 ```
 
-After that, get the source code and run:  
+> The Gradle build automatically syncs the latest files from `www/` into the APK assets before compiling.
+
+### 3. Local Python Server & CLI
+
+Requires Python 3 and [`bleak`](https://bleak.readthedocs.io/) (see `requirements.txt`):
+
 ```bash
-python3 server.py
+# Run web UI on http://127.0.0.1:8095
+uv run server.py
+
+# Expose to LAN (e.g. control from a phone on the same Wi-Fi)
+uv run server.py -a
+
+# CLI printing
+uv run printer.py --help
 ```
 
-### Worth to Note
+Optional environment variables for `server.py` / `printer.py`:
+- `CAT_PRINTER_MTU` — BLE write chunk size in bytes (default `180`)
+- `CAT_PRINTER_DELAY` — delay between BLE write chunks in seconds (default `0.012`)
 
-For all supported platforms,  
-You can also use “pure” edition once you have [Python 3](https://www.python.org/) installed,  
-or “bare” edition if you also managed to install `bleak` via `pip`.
+#### Linux BlueZ Note (`SC03h` / `br-connection-refused`)
 
-If you like command-line, installing [ImageMagick](https://imagemagick.org/) and [Ghostscript](https://ghostscript.com/) could be very helpful.
+Some `SC03h` printers advertise a BR/EDR flag (`0x0a`), causing BlueZ in dual-mode to fail with `br-connection-refused`. Temporarily switching the adapter to BLE-only fixes both `server.py` and desktop Chrome Web Bluetooth:
 
-See the [releases](https://github.com/NaitLee/Cat-Printer/releases) now!
+```bash
+# Switch to BLE-only for printing
+sudo btmgmt power off && sleep 1 && sudo btmgmt bredr off && sudo btmgmt le on && sudo btmgmt power on
 
-## Problems?
-
-Please use Issue or Discussion if there’s something in your mind!
-
-Of course Pull Requests are welcome if you can handle them!
-
-## Licensefdroidhowtomarkets
-
-
-Copyright © 2021-2024 NaitLee Soft. Some rights reserved.
-
-```
-This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
-This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
-You should have received a copy of the GNU General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
+# Restore normal Bluetooth (headphones, speakers, etc.)
+sudo btmgmt power off && sleep 1 && sudo btmgmt bredr on && sudo btmgmt le on && sudo btmgmt power on
 ```
 
-See file `LICENSE`, and detail of used JavaScript in file `www/jslicense.html`
+## Project Structure
 
-Particularly, `printer.py`, `server.py` and `main.js` are released under GNU GPL 3 (`GPL-3.0-or-later`).  
-All other parts, except which have special statements, are in Public Domain (`CC0-1.0-only`).
+```text
+www/                  Static frontend & PWA (HTML/CSS/JS, Web Bluetooth + native APK bridge, Web Audio engine, EN/CZ i18n)
+android/              Native Android Gradle/Kotlin WebView + BluetoothGatt wrapper
+printer.py            Python BLE printer driver & CLI (bleak)
+server.py             Local HTTP API server for the web UI
+printer_lib/          Protocol commander, model definitions, i18n, and text renderer
+.github/workflows/    GitHub Pages PWA deploy (pages.yml) & Android APK build (android-apk.yml)
+```
 
---------
+## License & Credits
 
-## Contribution
+Based on [NaitLee/Cat-Printer](https://github.com/NaitLee/Cat-Printer) (Copyright © 2021–2024 NaitLee Soft).
 
-You may interested in language support, anyway. There are translation files in directory `www/lang` and `readme.i18n/`!
-
-You can correct mistakes here/there, if there are any. Also feel free to make it (truly) better!
-
-Also interested in code development? See [CONTRIBUTING.md](CONTRIBUTING.md) and [development.md](development.md)!
-
-After that, give yourself a credit in `www/about.html`, if you prefer.
-
-### Credits
-
-- Of course, Python & the Web!
-- [Bleak](https://bleak.readthedocs.io/en/latest/) Bluetooth-Low-Energy library! The overall Hero!
-- [roddeh-i18n](https://github.com/roddeh/i18njs), the current built-in i18n is inspired by this
-- [PF2 font](http://grub.gibibit.com/New_font_format), great minimal raster font idea
-- ImageMagick & Ghostscript, never mention other if something useful is already in one’s system
-- [python-for-android](https://python-for-android.readthedocs.io/en/latest/), though there are some painful troubles
-- [AdvancedWebView](https://github.com/delight-im/Android-AdvancedWebView) for saving my life from Java
-- Stack Overflow & the whole Internet, you let me know Android `Activity` all from beginning
-  ... and many other helpful ideas as well
-- Everyone that contributed through Issue/Pull Request/Discussion
-- Everyone that is using this & caring about software freedom
-- ... Everyone is Awesome!
+Licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`) — see [LICENSE](LICENSE) and [www/jslicense.html](www/jslicense.html).
