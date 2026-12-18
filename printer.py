@@ -866,17 +866,23 @@ class PrinterDriver(Commander):
         if last_ink_row == 0 and not self.dry_run:
             debug('[PRINT] Image is completely white, skipping print')
             return
-        self._prepare()
-        # TODO: consider compression on new devices
-        send_rows = rows if self.dry_run else rows[:last_ink_row]
-        for chunk in send_rows:
-            if self.dry_run:
-                chunk = b'\x00' * len(chunk)
-            self.draw_bitmap(chunk)
-        if self.dump:
-            with open('dump.pbm', 'wb') as dump_pbm:
-                dump_pbm.write(next(data.to_pbm(merge_pages=True)))
-        self._finish()
+        prev_delay = self.write_delay
+        if self.speed and self.speed <= 10:
+            self.write_delay = min(self.write_delay, 0.005)
+        try:
+            self._prepare()
+            # TODO: consider compression on new devices
+            send_rows = rows if self.dry_run else rows[:last_ink_row]
+            for chunk in send_rows:
+                if self.dry_run:
+                    chunk = b'\x00' * len(chunk)
+                self.draw_bitmap(chunk)
+            if self.dump:
+                with open('dump.pbm', 'wb') as dump_pbm:
+                    dump_pbm.write(next(data.to_pbm(merge_pages=True)))
+            self._finish()
+        finally:
+            self.write_delay = prev_delay
 
     def _get_pf2(self, path: str):
         ''' Get file io of a PF2 font in several ways

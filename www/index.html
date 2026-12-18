@@ -85,9 +85,16 @@
 
                             <label class="slider-row">
                                 <span class="field-label" data-i18n="quality-">Quality:</span>
-                                <input type="range" min="12" max="40" value="20" step="2" name="quality" data-key data-default />
+                                <input type="range" min="4" max="48" value="20" step="1" name="quality" data-key data-default />
                                 <output class="slider-value" data-for="quality">20</output>
                             </label>
+                            <div class="speed-presets" role="group" aria-label="Speed presets">
+                                <button type="button" class="btn-ghost btn-xs" data-quality="4" data-i18n="speed-turbo">Turbo (4)</button>
+                                <button type="button" class="btn-ghost btn-xs" data-quality="8" data-i18n="speed-loud">Loud (8)</button>
+                                <button type="button" class="btn-ghost btn-xs" data-quality="14" data-i18n="speed-fast">Fast (14)</button>
+                                <button type="button" class="btn-ghost btn-xs" data-quality="20" data-i18n="speed-normal">Normal (20)</button>
+                                <button type="button" class="btn-ghost btn-xs" data-quality="36" data-i18n="speed-dark">Dark (36)</button>
+                            </div>
 
                             <div class="checkbox-row">
                                 <label class="check-pill">
@@ -349,7 +356,7 @@
                                 </label>
                                 <label class="check-pill" id="row-ble-safe-mode">
                                     <input type="checkbox" name="ble-safe-mode" />
-                                    <span data-i18n="ble-safe-mode">Safe 20 B BLE packets (for Pixel / Android)</span>
+                                    <span data-i18n="ble-safe-mode">Compatible BLE mode (Pixel / Android, skip ae02 notify)</span>
                                 </label>
                             </div>
                         </div>
@@ -360,6 +367,7 @@
                             </button>
                             <button id="test-unknown-device" class="btn-secondary" data-i18n="test-unknown-device" data-key>Test Unknown Device</button>
                             <button type="button" id="button-ble-disconnect" class="btn-secondary hidden" data-i18n="disconnect-bluetooth">Disconnect BT</button>
+                            <button type="button" id="button-ble-test" class="btn-secondary hidden">BLE Test</button>
                             <button type="button" id="button-ble-log" class="btn-secondary hidden" data-panel="panel-error" data-i18n="ble-log">BLE Log</button>
                             <button class="btn-secondary hidden" data-panel="panel-error" data-i18n="error-message" data-key>Error Message</button>
                             <button id="button-exit" class="btn-danger" data-i18n="exit" data-key>Exit</button>
@@ -541,8 +549,8 @@
     <script defer src="./i18n.js"></script>
     <script defer src="./image.js"></script>
     <script defer src="./audio.js"></script>
-    <script defer src="./webbluetooth.js"></script>
+    <script defer src="./webbluetooth.js?v=9"></script>
     <script defer src="./accessibility.js"></script>
-    <script defer src="./main.js"></script>
+    <script defer src="./main.js?v=9"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'cat-printer-pwa-v5';
+const CACHE_NAME = 'cat-printer-pwa-v9';
 const CORE_ASSETS = [
     './',
     './index.html',
@@ -53,9 +53,9 @@ self.addEventListener('fetch', (event) => {
     if (url.origin !== self.location.origin) return;
     if (url.pathname.endsWith('/~every.js')) return;
 
-    // Network-first with offline cache fallback so updates apply immediately when online
+    // Network-first with HTTP cache revalidation so Android Chrome updates apply immediately
     event.respondWith(
-        fetch(req)
+        fetch(req, { cache: 'no-cache' })
             .then((res) => {
                 if (res && res.status === 200 && res.type === 'basic') {
                     const copy = res.clone();

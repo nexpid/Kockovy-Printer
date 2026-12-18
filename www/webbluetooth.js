@@ -7,6 +7,7 @@ with Android 15/16 (Pixel) GATT queue / MTU / reconnect hardening.
 'use strict';
 
 class WebBlePrinter {
+    static VERSION = 'v9';
     static SERVICE_AE30 = '0000ae30-0000-1000-8000-00805f9b34fb';
     static SERVICE_AF30 = '0000af30-0000-1000-8000-00805f9b34fb';
     static CHAR_TX = '0000ae01-0000-1000-8000-00805f9b34fb';
@@ -121,11 +122,12 @@ class WebBlePrinter {
         this.txChar = null;
         this.rxChar = null;
         this.model = WebBlePrinter.resolveModel('');
-        // Safe BLE default on Android (Pixel 9a / Android 15+ can wedge GATT queue on >20B writes
-        // when ATT MTU stays 23); desktop / explicitly negotiated MTU can use up to 180B.
+        // Android / Pixel compatibility default: skips ae02 startNotifications() (which can hang
+        // on Android 15-18 Chrome and wedge the GATT queue) and uses fast 120B/12ms pacing (~10 KB/s)
+        // with automatic MTU step-down (120 -> 60 -> 20B) if a device rejects larger writes.
         this.safeMode = WebBlePrinter.isAndroidBrowser();
-        this.mtu = this.safeMode ? 20 : 180;
-        this.writeDelayMs = this.safeMode ? 25 : 12;
+        this.mtu = this.safeMode ? 120 : 180;
+        this.writeDelayMs = this.safeMode ? 12 : 8;
         this._paused = false;
         this._lastStatusFlags = 0;
         this._lastStatusText = '';
@@ -137,6 +139,7 @@ class WebBlePrinter {
         this.logs = [];
         this._boundNotify = (event) => this._handleNotify(event);
         this._boundDisconnect = () => this._handleDisconnected();
+        this.log(`WebBlePrinter ${WebBlePrinter.VERSION} ready (android=${WebBlePrinter.isAndroidBrowser()})`);
     }
 
     get isConnected() {
@@ -155,22 +158,22 @@ class WebBlePrinter {
     }
 
     _applyMtuDefaults() {
-        if (this.safeMode) {
-            this.mtu = 20;
-            this.writeDelayMs = 25;
-            return;
-        }
         const nativeMax = (
             (this.server && typeof this.server.maxWriteWithoutResponseSize === 'number' && this.server.maxWriteWithoutResponseSize) ||
             (this.txChar && typeof this.txChar.maxWriteWithoutResponseSize === 'number' && this.txChar.maxWriteWithoutResponseSize) ||
             0
         );
+        if (this.safeMode) {
+            this.mtu = nativeMax >= 20 ? Math.min(120, nativeMax) : 120;
+            this.writeDelayMs = this.mtu <= 20 ? 4 : 12;
+            return;
+        }
         if (nativeMax >= 20) {
             this.mtu = Math.min(180, nativeMax);
         } else {
             this.mtu = 180;
         }
-        this.writeDelayMs = 12;
+        this.writeDelayMs = this.mtu <= 20 ? 4 : 8;
     }
 
     onDisconnect(cb) {
@@ -267,7 +270,7 @@ class WebBlePrinter {
         };
     }
 
-    async connectDevice(device) {
+    async connectDevice(device, { skipNotify = false } = {}) {
         if (this.device && this.device !== device) {
             await this.disconnect();
         }
@@ -285,7 +288,7 @@ class WebBlePrinter {
 
         this.log(`Connecting to ${device.name || device.id}...`);
         this.server = await WebBlePrinter.withTimeout(device.gatt.connect(), 10000, 'gatt.connect');
-        // Android 15/16 settling delay before service discovery & notifications
+        // Android 15-18 settling delay before service discovery
         await WebBlePrinter.sleep(200);
 
         let service = null;
@@ -302,27 +305,43 @@ class WebBlePrinter {
         this.txChar = await WebBlePrinter.withTimeout(
             service.getCharacteristic(WebBlePrinter.CHAR_TX), 5000, 'char ae01'
         );
+        const txProps = this.txChar.properties || {};
+        this.log(`ae01 props: write=${Boolean(txProps.write)} writeNoResp=${Boolean(txProps.writeWithoutResponse)}`);
 
-        // Subscribe only to ae02 (primary notify); non-fatal & timed so Pixel GATT queue never wedges
+        // On Pixel / Android 15-18 Chrome, startNotifications() (CCCD 0x2902 writeDescriptor)
+        // can hang forever; Promise.race does NOT cancel the in-flight Android GATT op, which
+        // permanently blocks every subsequent write on ae01. Skip it in safeMode, and if it
+        // ever times out in normal mode, reset GATT and reconnect cleanly without notifications.
         this.rxChar = null;
-        try {
-            const ch = await WebBlePrinter.withTimeout(
-                service.getCharacteristic(WebBlePrinter.CHAR_RX), 4000, 'char ae02'
-            );
-            ch.removeEventListener('characteristicvaluechanged', this._boundNotify);
-            ch.addEventListener('characteristicvaluechanged', this._boundNotify);
-            await WebBlePrinter.withTimeout(ch.startNotifications(), 2500, 'startNotifications ae02');
-            this.rxChar = ch;
-            this.log('Subscribed to ae02 notify');
-        } catch (err) {
-            this.log(`ae02 notify skipped: ${err?.message || err}`);
+        if (this.safeMode || skipNotify) {
+            this.log(`ae02 notify skipped (${this.safeMode ? 'safeMode' : 'fallback'})`);
+        } else {
+            try {
+                const ch = await WebBlePrinter.withTimeout(
+                    service.getCharacteristic(WebBlePrinter.CHAR_RX), 4000, 'char ae02'
+                );
+                ch.removeEventListener('characteristicvaluechanged', this._boundNotify);
+                ch.addEventListener('characteristicvaluechanged', this._boundNotify);
+                await WebBlePrinter.withTimeout(ch.startNotifications(), 2500, 'startNotifications ae02');
+                this.rxChar = ch;
+                this.log('Subscribed to ae02 notify');
+            } catch (err) {
+                const msg = String(err?.message || err);
+                this.log(`ae02 notify failed: ${msg}`);
+                if (msg.includes('BLE timeout')) {
+                    this.log('Resetting GATT to clear stuck startNotifications and reconnecting without notify...');
+                    this.disconnectSync();
+                    await WebBlePrinter.sleep(300);
+                    return await this.connectDevice(device, { skipNotify: true });
+                }
+            }
         }
 
         this._paused = false;
         this._lastStatusFlags = 0;
         this._lastStatusText = '';
         this._applyMtuDefaults();
-        this.log(`Connected! model=${this.model.name} mtu=${this.mtu} delay=${this.writeDelayMs}ms safe=${this.safeMode}`);
+        this.log(`Connected! ver=${WebBlePrinter.VERSION} model=${this.model.name} mtu=${this.mtu} delay=${this.writeDelayMs}ms safe=${this.safeMode}`);
     }
 
     async ensureConnected(acceptAll = false) {
@@ -386,9 +405,15 @@ class WebBlePrinter {
         }
         // Always pass an exact tightly-sized ArrayBuffer copy (some Android Chrome builds misbehave on subarray views)
         const payload = new Uint8Array(chunk);
-        const op = typeof this.txChar.writeValueWithoutResponse === 'function'
-            ? this.txChar.writeValueWithoutResponse(payload)
-            : this.txChar.writeValue(payload);
+        const props = this.txChar.properties || {};
+        let op;
+        if (props.writeWithoutResponse !== false && typeof this.txChar.writeValueWithoutResponse === 'function') {
+            op = this.txChar.writeValueWithoutResponse(payload);
+        } else if (typeof this.txChar.writeValueWithResponse === 'function') {
+            op = this.txChar.writeValueWithResponse(payload);
+        } else {
+            op = this.txChar.writeValue(payload);
+        }
         try {
             await WebBlePrinter.withTimeout(op, 4000, `write ${payload.length}B`);
         } catch (err) {
@@ -443,9 +468,15 @@ class WebBlePrinter {
                         this.mtu = 100;
                         this.log('Stepped down MTU to 100B');
                         continue;
+                    } else if (this.mtu > 60) {
+                        this.mtu = 60;
+                        this.writeDelayMs = 8;
+                        this.log('Stepped down MTU to 60B');
+                        continue;
                     } else if (this.mtu > 20) {
                         this.mtu = 20;
-                        this.log('Stepped down MTU to 20B');
+                        this.writeDelayMs = 4;
+                        this.log('Stepped down MTU to 20B (delay=4ms)');
                         continue;
                     }
                 }
@@ -469,7 +500,7 @@ class WebBlePrinter {
     _cmdGetState() { return WebBlePrinter.makeCommand(0xa3, new Uint8Array([0x00])); }
     _cmdStartPrinting() { return new Uint8Array([0x51, 0x78, 0xa3, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff]); }
     _cmdStartPrintingNew() { return new Uint8Array([0x12, 0x51, 0x78, 0xa3, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff]); }
-    _cmdApplyEnergy() { return WebBlePrinter.makeCommand(0xbe, new Uint8Array([0x01])); }
+    _cmdApplyEnergy(isText = true) { return WebBlePrinter.makeCommand(0xbe, new Uint8Array([isText ? 0x01 : 0x00])); }
     _cmdUpdateDevice() { return WebBlePrinter.makeCommand(0xa9, new Uint8Array([0x00])); }
     _cmdSetDpi200() { return WebBlePrinter.makeCommand(0xa4, new Uint8Array([50])); }
     _cmdStartLattice() {
@@ -510,6 +541,7 @@ class WebBlePrinter {
         const dryRun = Boolean(opts.dryRun);
         const energy = Math.round((opts.energy ?? 64) * 0x100);
         const speed = Math.round(opts.quality ?? 20);
+        const textMode = Boolean(opts.textMode);
 
         let rows = new Array(height);
         for (let r = 0; r < height; r++) {
@@ -545,40 +577,50 @@ class WebBlePrinter {
         this._lastStatusFlags = 0;
         this._lastStatusText = '';
 
-        this.log(`printBitmap ${width}x${sendRows.length}/${height} energy=0x${energy.toString(16)} speed=${speed}`);
-        this._queue(this._cmdGetState());
-        await this.flush(true);
-        await WebBlePrinter.sleep(150);
-        if (this._lastStatusFlags) {
-            throw new Error(`Printer fault: ${this._lastStatusText}`);
+        const prevDelay = this.writeDelayMs;
+        if (speed && speed <= 10) {
+            this.writeDelayMs = Math.min(this.writeDelayMs, 4);
         }
-
-        this._queue(this.model.isNewKind ? this._cmdStartPrintingNew() : this._cmdStartPrinting());
-        this._queue(this._cmdSetDpi200());
-        if (speed) this._queue(this._cmdSetSpeed(speed));
-        this._queue(this._cmdSetEnergy(energy));
-        this._queue(this._cmdApplyEnergy());
-        this._queue(this._cmdUpdateDevice());
-        await this.flush(true);
-
-        this._queue(this._cmdStartLattice());
-        const blankRow = new Uint8Array(rowBytes);
-        for (let i = 0; i < sendRows.length; i++) {
-            await this._send(this._cmdDrawBitmap(dryRun ? blankRow : sendRows[i]), true);
-        }
-
-        this._queue(this._cmdEndLattice());
-        this._queue(this._cmdSetSpeed(8));
-        if (this.model.problemFeeding) {
-            for (let i = 0; i < 128; i++) {
-                await this._send(this._cmdDrawBitmap(blankRow), true);
+        try {
+            this.log(`printBitmap ${width}x${sendRows.length}/${height} mode=${textMode ? 'text' : 'image'} energy=0x${energy.toString(16)} speed=${speed} delay=${this.writeDelayMs}ms`);
+            if (this.rxChar) {
+                this._queue(this._cmdGetState());
+                await this.flush(true);
+                await WebBlePrinter.sleep(150);
+                if (this._lastStatusFlags) {
+                    throw new Error(`Printer fault: ${this._lastStatusText}`);
+                }
             }
-        } else {
-            this._queue(this._cmdFeedPaper(128));
+
+            this._queue(this.model.isNewKind ? this._cmdStartPrintingNew() : this._cmdStartPrinting());
+            this._queue(this._cmdSetDpi200());
+            if (speed) this._queue(this._cmdSetSpeed(speed));
+            this._queue(this._cmdSetEnergy(energy));
+            this._queue(this._cmdApplyEnergy(textMode));
+            this._queue(this._cmdUpdateDevice());
+            await this.flush(true);
+
+            this._queue(this._cmdStartLattice());
+            const blankRow = new Uint8Array(rowBytes);
+            for (let i = 0; i < sendRows.length; i++) {
+                await this._send(this._cmdDrawBitmap(dryRun ? blankRow : sendRows[i]), true);
+            }
+
+            this._queue(this._cmdEndLattice());
+            this._queue(this._cmdSetSpeed(8));
+            if (this.model.problemFeeding) {
+                for (let i = 0; i < 128; i++) {
+                    await this._send(this._cmdDrawBitmap(blankRow), true);
+                }
+            } else {
+                this._queue(this._cmdFeedPaper(128));
+            }
+            this._queue(this._cmdGetState());
+            await this.flush(true);
+            await WebBlePrinter.sleep(200);
+        } finally {
+            this.writeDelayMs = prevDelay;
         }
-        this._queue(this._cmdGetState());
-        await this.flush(true);
-        await WebBlePrinter.sleep(200);
     }
 
     async playNoise({ pattern = 'buzz', speed = 8, steps = 48, oscillate = true } = {}) {
@@ -680,7 +722,7 @@ class WebBlePrinter {
             this._cmdSetSpeed(speed),
             direction === 'feed' ? this._cmdFeedPaper(steps) : this._cmdRetractPaper(steps)
         ];
-        if (this.safeMode) {
+        if (this.mtu < 40) {
             for (const c of cmds) {
                 this._queue(c);
                 await this.flush(false);
@@ -689,5 +731,98 @@ class WebBlePrinter {
             for (const c of cmds) this._queue(c);
             await this.flush(false);
         }
+    }
+
+    async runDiagnostics() {
+        this.log(`=== BLE DIAGNOSTICS (${WebBlePrinter.VERSION}) ===`);
+        if (!this.isConnected) {
+            await this.ensureConnected(false);
+        }
+        // 1. Dump all characteristics & properties on ae30
+        try {
+            const svc = await this.server.getPrimaryService(WebBlePrinter.SERVICE_AE30);
+            const chars = await svc.getCharacteristics();
+            this.log(`ae30 chars (${chars.length}):`);
+            for (const ch of chars) {
+                const p = ch.properties || {};
+                const flags = [
+                    p.read && 'R',
+                    p.write && 'W',
+                    p.writeWithoutResponse && 'WNR',
+                    p.notify && 'N',
+                    p.indicate && 'I'
+                ].filter(Boolean).join(',');
+                const maxW = typeof ch.maxWriteWithoutResponseSize === 'number' ? ` maxWNR=${ch.maxWriteWithoutResponseSize}` : '';
+                this.log(`  ${ch.uuid.slice(4, 8)}: [${flags}]${maxW}`);
+            }
+        } catch (err) {
+            this.log(`char dump err: ${err?.name || ''} ${err?.message || err}`);
+        }
+
+        // 2. Test writeValueWithoutResponse #1 and (if hung) concurrent #2
+        const t1 = performance.now();
+        const p1 = this.txChar.writeValueWithoutResponse(new Uint8Array(this._cmdSetEnergy(0)));
+        p1.then(
+            () => this.log(`T1 writeNoResp #1 RESOLVED in ${Math.round(performance.now() - t1)}ms`),
+            (e) => this.log(`T1 writeNoResp #1 REJECTED in ${Math.round(performance.now() - t1)}ms: ${e?.name || ''} ${e?.message || e}`)
+        );
+        const r1 = await Promise.race([
+            p1.then(() => 'ok', () => 'err'),
+            WebBlePrinter.sleep(900).then(() => 'pending')
+        ]);
+        if (r1 === 'pending') {
+            this.log('T1 writeNoResp #1 STILL PENDING after 900ms -> firing #2 (feed 32) without awaiting #1...');
+            const t2 = performance.now();
+            try {
+                const p2 = this.txChar.writeValueWithoutResponse(new Uint8Array(this._cmdFeedPaper(32)));
+                p2.then(
+                    () => this.log(`T2 writeNoResp #2 RESOLVED in ${Math.round(performance.now() - t2)}ms`),
+                    (e) => this.log(`T2 writeNoResp #2 REJECTED in ${Math.round(performance.now() - t2)}ms: ${e?.name || ''} ${e?.message || e}`)
+                );
+                const r2 = await Promise.race([
+                    p2.then(() => 'ok', () => 'err'),
+                    WebBlePrinter.sleep(900).then(() => 'pending')
+                ]);
+                if (r2 === 'pending') this.log('T2 writeNoResp #2 ALSO PENDING after 900ms');
+            } catch (e) {
+                this.log(`T2 sync throw: ${e?.name || ''} ${e?.message || e}`);
+            }
+        } else if (r1 === 'ok') {
+            this.log('T1 succeeded! Testing #2 sequential writeNoResp (feed 32)...');
+            const t2 = performance.now();
+            try {
+                await WebBlePrinter.withTimeout(
+                    this.txChar.writeValueWithoutResponse(new Uint8Array(this._cmdFeedPaper(32))),
+                    1500, 'T2 seq'
+                );
+                this.log(`T2 sequential RESOLVED in ${Math.round(performance.now() - t2)}ms`);
+            } catch (e) {
+                this.log(`T2 sequential FAILED: ${e?.name || ''} ${e?.message || e}`);
+            }
+        }
+
+        // 3. Fresh reconnect & test legacy writeValue()
+        this.log('Reconnecting for T3 legacy writeValue()...');
+        this.disconnectSync();
+        await WebBlePrinter.sleep(400);
+        await this.connectDevice(this.device, { skipNotify: true });
+        if (typeof this.txChar.writeValue === 'function') {
+            const t3 = performance.now();
+            const p3 = this.txChar.writeValue(new Uint8Array(this._cmdFeedPaper(32)));
+            p3.then(
+                () => this.log(`T3 legacy writeValue RESOLVED in ${Math.round(performance.now() - t3)}ms`),
+                (e) => this.log(`T3 legacy writeValue REJECTED in ${Math.round(performance.now() - t3)}ms: ${e?.name || ''} ${e?.message || e}`)
+            );
+            const r3 = await Promise.race([
+                p3.then(() => 'ok', () => 'err'),
+                WebBlePrinter.sleep(1000).then(() => 'pending')
+            ]);
+            if (r3 === 'pending') this.log('T3 legacy writeValue STILL PENDING after 1000ms');
+        } else {
+            this.log('T3 legacy writeValue not available');
+        }
+
+        this.disconnectSync();
+        this.log('=== DIAGNOSTICS DONE (watch if paper moved during T2 / T3!) ===');
     }
 }

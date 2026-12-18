@@ -228,7 +228,12 @@
     "web-bluetooth-unsupported": "Tento prohlížeč nepodporuje Web Bluetooth (použij Chrome / Brave / Edge přes HTTPS).",
     "connected-device": "Připojeno: {0}",
     "disconnected-device": "Tiskárna odpojena",
-    "ble-safe-mode": "Bezpečné BLE pakety 20 B (pro Pixel / Android)",
+    "ble-safe-mode": "Kompatibilní BLE režim (Pixel / Android, bez ae02 notify)",
     "disconnect-bluetooth": "Odpojit BT",
-    "ble-log": "BLE log"
+    "ble-log": "BLE log",
+    "speed-turbo": "Turbo (4)",
+    "speed-loud": "Hlasitý (8)",
+    "speed-fast": "Rychlý (14)",
+    "speed-normal": "Běžný (20)",
+    "speed-dark": "Tmavý (36)"
 }

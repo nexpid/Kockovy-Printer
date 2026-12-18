@@ -472,6 +472,25 @@ input[type="number"] {
     padding: 6px 10px;
 }
 
+.speed-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: -2px;
+}
+
+.speed-presets button {
+    flex: 1 1 auto;
+    font-size: 11.5px;
+    padding: 4px 7px;
+}
+
+.speed-presets button.active {
+    background: var(--accent-soft, rgba(99, 102, 241, 0.18));
+    border-color: var(--accent, #6366f1);
+    color: var(--text, inherit);
+}
+
 .field-row {
     display: flex;
     align-items: center;

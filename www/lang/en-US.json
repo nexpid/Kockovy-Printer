@@ -229,7 +229,12 @@
     "web-bluetooth-unsupported": "This browser does not support Web Bluetooth (use Chrome / Brave / Edge over HTTPS).",
     "connected-device": "Connected: {0}",
     "disconnected-device": "Printer disconnected",
-    "ble-safe-mode": "Safe 20 B BLE packets (for Pixel / Android)",
+    "ble-safe-mode": "Compatible BLE mode (Pixel / Android, skip ae02 notify)",
     "disconnect-bluetooth": "Disconnect BT",
-    "ble-log": "BLE Log"
+    "ble-log": "BLE Log",
+    "speed-turbo": "Turbo (4)",
+    "speed-loud": "Loud (8)",
+    "speed-fast": "Fast (14)",
+    "speed-normal": "Normal (20)",
+    "speed-dark": "Dark (36)"
 }

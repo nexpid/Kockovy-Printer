@@ -552,12 +552,26 @@ class CanvasController {
         }
         Ev.put('[name="energy"]', 'change', (event) => onEnergy(event.currentTarget.value), this);
 
-        // Quality output readout
+        // Quality output readout + speed preset buttons
         const qualityInput = document.querySelector('[name="quality"]');
+        const speedPresetBtns = Array.from(document.querySelectorAll('.speed-presets button[data-quality]'));
         if (qualityInput) {
-            const syncQ = () => this.updateSliderOutput('quality', qualityInput.value);
+            const syncQ = () => {
+                this.updateSliderOutput('quality', qualityInput.value);
+                const cur = String(Math.round(parseFloat(qualityInput.value)));
+                for (const b of speedPresetBtns) {
+                    b.classList.toggle('active', b.getAttribute('data-quality') === cur);
+                }
+            };
             qualityInput.addEventListener('input', syncQ);
             qualityInput.addEventListener('change', syncQ);
+            for (const btn of speedPresetBtns) {
+                btn.addEventListener('click', () => {
+                    qualityInput.value = btn.getAttribute('data-quality');
+                    syncQ();
+                    qualityInput.dispatchEvent(new Event('change', { bubbles: true }));
+                });
+            }
             syncQ();
         }
 
@@ -1311,6 +1325,26 @@ class Main {
                 Notice.note('disconnected-device');
             });
         }
+        const btnBleTest = document.getElementById('button-ble-test');
+        if (btnBleTest) {
+            btnBleTest.addEventListener('click', async () => {
+                if (!this.webBle || this.isPrinting) return;
+                this.isPrinting = true;
+                try {
+                    Notice.wait('connecting');
+                    await this.webBle.runDiagnostics();
+                    Panel('panel-error');
+                    Notice.note('finished');
+                } catch (err) {
+                    console.error('[WebBLE] diag error:', err);
+                    this.webBle.log(`DIAG ERROR: ${err?.name || ''} ${err?.message || err}`);
+                    Panel('panel-error');
+                    Notice.error(err?.message || String(err));
+                } finally {
+                    this.isPrinting = false;
+                }
+            });
+        }
         this.conf('[name="algo"]'  , 'change', 'mono_algorithm',
             (value) => this.settings['text_mode'] = (value === 'algo-direct')
         );
@@ -1434,12 +1468,14 @@ class Main {
         const rowSafeMode = document.getElementById('row-ble-safe-mode');
         const safeModeToggle = document.querySelector('[name="ble-safe-mode"]');
         const btnDisconnect = document.getElementById('button-ble-disconnect');
+        const btnBleTest = document.getElementById('button-ble-test');
         const btnBleLog = document.getElementById('button-ble-log');
         const btnRefresh = document.getElementById('device-refresh');
         if (btnExit) btnExit.classList.toggle('hidden', !this.hasServer);
         if (rowScanTime) rowScanTime.classList.toggle('hidden', this.useWebBluetooth);
         if (rowSafeMode) rowSafeMode.classList.toggle('hidden', !this.useWebBluetooth);
         if (btnDisconnect) btnDisconnect.classList.toggle('hidden', !this.useWebBluetooth);
+        if (btnBleTest) btnBleTest.classList.toggle('hidden', !this.useWebBluetooth);
         if (btnBleLog) btnBleLog.classList.toggle('hidden', !this.useWebBluetooth);
         if (wbToggle) {
             wbToggle.checked = this.useWebBluetooth;
@@ -2143,7 +2179,8 @@ class Main {
                             energy: this.settings.energy ?? 64,
                             quality: this.settings.quality ?? 20,
                             flip: Boolean(this.settings.flip),
-                            dryRun: Boolean(this.settings.dry_run)
+                            dryRun: Boolean(this.settings.dry_run),
+                            textMode: this.settings.mono_algorithm === 'algo-direct'
                         }
                     );
                 } else {
