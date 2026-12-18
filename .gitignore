@@ -51,3 +51,9 @@ test.png
 thumbs.db
 thumbs.db:encryptable
 env/
+
+# Android Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

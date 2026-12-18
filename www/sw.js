@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'cat-printer-pwa-v9';
+const CACHE_NAME = 'cat-printer-pwa-v11';
 const CORE_ASSETS = [
     './',
     './index.html',

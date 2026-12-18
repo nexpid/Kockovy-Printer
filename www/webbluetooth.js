@@ -7,7 +7,7 @@ with Android 15/16 (Pixel) GATT queue / MTU / reconnect hardening.
 'use strict';
 
 class WebBlePrinter {
-    static VERSION = 'v9';
+    static VERSION = 'v11';
     static SERVICE_AE30 = '0000ae30-0000-1000-8000-00805f9b34fb';
     static SERVICE_AF30 = '0000af30-0000-1000-8000-00805f9b34fb';
     static CHAR_TX = '0000ae01-0000-1000-8000-00805f9b34fb';
@@ -46,12 +46,35 @@ class WebBlePrinter {
         0xfa, 0xfd, 0xf4, 0xf3
     ]);
 
+    static hasNativeAndroidBle() {
+        return typeof window !== 'undefined' && Boolean(window.AndroidBle);
+    }
+
     static isSupported() {
-        return typeof navigator !== 'undefined' && Boolean(navigator.bluetooth);
+        return WebBlePrinter.hasNativeAndroidBle() || (typeof navigator !== 'undefined' && Boolean(navigator.bluetooth));
     }
 
     static isAndroidBrowser() {
         return typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+    }
+
+    static bytesToBase64(bytes) {
+        let bin = '';
+        const step = 0x8000;
+        for (let i = 0; i < bytes.length; i += step) {
+            const slice = bytes.subarray(i, i + step);
+            bin += String.fromCharCode.apply(null, slice);
+        }
+        return btoa(bin);
+    }
+
+    static hexToBytes(hex) {
+        const clean = String(hex || '').replace(/[^0-9a-fA-F]/g, '');
+        const out = new Uint8Array(clean.length >> 1);
+        for (let i = 0; i < out.length; i++) {
+            out[i] = parseInt(clean.substr(i * 2, 2), 16);
+        }
+        return out;
     }
 
     static crc8(data) {
@@ -117,14 +140,19 @@ class WebBlePrinter {
     }
 
     constructor() {
+        this.isNativeAndroid = WebBlePrinter.hasNativeAndroidBle();
+        this._nativeConnected = false;
+        this._nativeName = '';
+        this._nativeAddress = '';
+        this._nativeReqSeq = 1;
+        this._nativePending = new Map();
         this.device = null;
         this.server = null;
         this.txChar = null;
         this.rxChar = null;
         this.model = WebBlePrinter.resolveModel('');
-        // Android / Pixel compatibility default: skips ae02 startNotifications() (which can hang
-        // on Android 15-18 Chrome and wedge the GATT queue) and uses fast 120B/12ms pacing (~10 KB/s)
-        // with automatic MTU step-down (120 -> 60 -> 20B) if a device rejects larger writes.
+        // Default safeMode=true on Android (skips ae02 notify which can stall/133 on Android 15-18;
+        // native APK still negotiates full 180B/8ms MTU speed).
         this.safeMode = WebBlePrinter.isAndroidBrowser();
         this.mtu = this.safeMode ? 120 : 180;
         this.writeDelayMs = this.safeMode ? 12 : 8;
@@ -139,14 +167,65 @@ class WebBlePrinter {
         this.logs = [];
         this._boundNotify = (event) => this._handleNotify(event);
         this._boundDisconnect = () => this._handleDisconnected();
-        this.log(`WebBlePrinter ${WebBlePrinter.VERSION} ready (android=${WebBlePrinter.isAndroidBrowser()})`);
+        if (this.isNativeAndroid) {
+            this._installNativeBridge();
+        }
+        this.log(`WebBlePrinter ${WebBlePrinter.VERSION} ready (nativeApk=${this.isNativeAndroid}, android=${WebBlePrinter.isAndroidBrowser()})`);
+    }
+
+    _installNativeBridge() {
+        window.__androidBleResolve = (reqId, jsonStr) => {
+            const entry = this._nativePending.get(reqId);
+            if (!entry) return;
+            this._nativePending.delete(reqId);
+            try {
+                entry.resolve(jsonStr ? JSON.parse(jsonStr) : {});
+            } catch (_) {
+                entry.resolve(jsonStr);
+            }
+        };
+        window.__androidBleReject = (reqId, msg) => {
+            const entry = this._nativePending.get(reqId);
+            if (!entry) return;
+            this._nativePending.delete(reqId);
+            const err = new Error(msg || 'Native BLE error');
+            if (msg === 'USER_CANCELLED') err.name = 'NotFoundError';
+            entry.reject(err);
+        };
+        window.__androidBleNotify = (hex) => {
+            this._handleNotifyBytes(WebBlePrinter.hexToBytes(hex));
+        };
+        window.__androidBleLog = (msg) => {
+            this.log(`[APK] ${msg}`);
+        };
+        window.__androidBleDisconnected = () => {
+            this._nativeConnected = false;
+            this._handleDisconnected();
+        };
+    }
+
+    _callNative(method, ...args) {
+        return new Promise((resolve, reject) => {
+            const reqId = this._nativeReqSeq++;
+            this._nativePending.set(reqId, { resolve, reject });
+            try {
+                window.AndroidBle[method](reqId, ...args);
+            } catch (err) {
+                this._nativePending.delete(reqId);
+                reject(err);
+            }
+        });
     }
 
     get isConnected() {
+        if (this.isNativeAndroid) return Boolean(this._nativeConnected);
         return Boolean(this.device && this.device.gatt && this.device.gatt.connected && this.txChar);
     }
 
     get deviceLabel() {
+        if (this.isNativeAndroid) {
+            return this._nativeName || this._nativeAddress || 'BLE Printer';
+        }
         if (!this.device) return '';
         return this.device.name || this.device.id || 'BLE Printer';
     }
@@ -207,6 +286,11 @@ class WebBlePrinter {
         const dv = event.target?.value;
         if (!dv) return;
         const raw = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+        this._handleNotifyBytes(raw);
+    }
+
+    _handleNotifyBytes(raw) {
+        if (!raw || !raw.length) return;
         const hex = Array.from(raw, (b) => b.toString(16).padStart(2, '0')).join('');
         this.log(`RX ae02 (${raw.length}B): ${hex}`);
         let idx = 0;
@@ -247,6 +331,25 @@ class WebBlePrinter {
     async requestAndConnect(acceptAll = false) {
         if (!WebBlePrinter.isSupported()) {
             throw new Error('Web Bluetooth is not supported in this browser. Use Chrome/Edge/Brave over HTTPS.');
+        }
+        if (this.isNativeAndroid) {
+            this.log(`native requestAndConnect(acceptAll=${acceptAll})...`);
+            const res = await this._callNative('requestAndConnect', Boolean(acceptAll), Boolean(this.safeMode));
+            this._nativeName = res.name || 'BLE Printer';
+            this._nativeAddress = res.address || '';
+            this._nativeConnected = true;
+            this.model = WebBlePrinter.resolveModel(this._nativeName);
+            this._paused = false;
+            this._lastStatusFlags = 0;
+            this._lastStatusText = '';
+            if (typeof res.mtu === 'number' && res.mtu >= 20) {
+                this.mtu = Math.min(180, res.mtu);
+            } else {
+                this._applyMtuDefaults();
+            }
+            this.writeDelayMs = this.mtu <= 20 ? 4 : 8;
+            this.log(`Connected (APK)! ver=${WebBlePrinter.VERSION} model=${this.model.name} mtu=${this.mtu} delay=${this.writeDelayMs}ms`);
+            return { name: this._nativeName, address: this._nativeAddress };
         }
         const optionalServices = [WebBlePrinter.SERVICE_AE30, WebBlePrinter.SERVICE_AF30];
         let options;
@@ -346,6 +449,24 @@ class WebBlePrinter {
 
     async ensureConnected(acceptAll = false) {
         if (this.isConnected) return true;
+        if (this.isNativeAndroid) {
+            if (this._nativeAddress) {
+                try {
+                    const res = await this._callNative('reconnect', this._nativeAddress, Boolean(this.safeMode));
+                    this._nativeName = res.name || this._nativeName || 'BLE Printer';
+                    this._nativeConnected = true;
+                    this.model = WebBlePrinter.resolveModel(this._nativeName);
+                    if (typeof res.mtu === 'number' && res.mtu >= 20) {
+                        this.mtu = Math.min(180, res.mtu);
+                    }
+                    return true;
+                } catch (err) {
+                    this.log(`Native reconnect failed: ${err?.message || err}`);
+                }
+            }
+            await this.requestAndConnect(acceptAll);
+            return this.isConnected;
+        }
         if (this.device) {
             try {
                 await this.connectDevice(this.device);
@@ -359,6 +480,12 @@ class WebBlePrinter {
     }
 
     disconnectSync() {
+        if (this.isNativeAndroid) {
+            this._nativeConnected = false;
+            this._paused = false;
+            try { window.AndroidBle.disconnect(); } catch (_) {}
+            return;
+        }
         try {
             if (this.device && this.device.gatt && this.device.gatt.connected) {
                 this.device.gatt.disconnect();
@@ -428,6 +555,16 @@ class WebBlePrinter {
     async flush(checkFaults = true) {
         const data = this._drainPending();
         if (!data.length) return;
+        if (this.isNativeAndroid) {
+            if (!this.isConnected) throw new Error('Printer disconnected during transfer');
+            const b64 = WebBlePrinter.bytesToBase64(data);
+            const res = await this._callNative('writeData', b64, this.mtu, this.writeDelayMs, Boolean(checkFaults));
+            if (res && typeof res.mtu === 'number' && res.mtu >= 20) {
+                this.mtu = Math.min(180, res.mtu);
+            }
+            this.log(`TX ${data.length}B in ${res?.chunks ?? '?'} chunks (native mtu=${this.mtu})`);
+            return;
+        }
         let offset = 0;
         let chunks = 0;
         while (offset < data.length) {
@@ -735,6 +872,14 @@ class WebBlePrinter {
 
     async runDiagnostics() {
         this.log(`=== BLE DIAGNOSTICS (${WebBlePrinter.VERSION}) ===`);
+        if (this.isNativeAndroid) {
+            if (!this.isConnected) {
+                await this.ensureConnected(false);
+            }
+            await this._callNative('runDiagnostics');
+            this.log('=== NATIVE DIAGNOSTICS DONE ===');
+            return;
+        }
         if (!this.isConnected) {
             await this.ensureConnected(false);
         }

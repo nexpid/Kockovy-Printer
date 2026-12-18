@@ -1391,11 +1391,28 @@ class Main {
             'high-contrast'
         );
 
+        const syncNativeTheme = () => {
+            if (!WebBlePrinter.hasNativeAndroidBle()) return;
+            try {
+                const isDark = document.body.classList.contains('dark-theme') ||
+                    (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+                window.AndroidBle.setSystemBarTheme(Boolean(isDark));
+            } catch (_) {}
+        };
+        const darkInput = document.querySelector('[name="dark-theme"]');
+        if (darkInput) {
+            darkInput.addEventListener('change', () => setTimeout(syncNativeTheme, 0));
+        }
+
         this.promise = new Promise(async (resolve, reject) => {
+            if (WebBlePrinter.hasNativeAndroidBle()) {
+                document.body.classList.add('native-apk', 'android');
+            }
             await this.loadConfig();
             await initI18n(this.settings['language']);
             this.updateTransportUi();
             await this.activateConfig();
+            syncNativeTheme();
 
             // one exception
             this.conf('#select-language', 'change', 'language');
@@ -1438,6 +1455,11 @@ class Main {
         };
     }
     initPwa() {
+        if (WebBlePrinter.hasNativeAndroidBle()) {
+            const btnInstall = document.getElementById('button-install-pwa');
+            if (btnInstall) btnInstall.classList.add('hidden');
+            return;
+        }
         if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
             navigator.serviceWorker.register('./sw.js').catch(() => {});
         }
